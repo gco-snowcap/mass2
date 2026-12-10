@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from typing import Any, cast
 from numpy.typing import ArrayLike, NDArray
 import itertools
+import lmfit
 import numpy as np
 
 
@@ -51,6 +52,7 @@ def find_local_maxima(pulse_heights: ArrayLike, gaussian_fwhm: float) -> tuple[N
     # The above ensures that lo & hi are floats, so that (lo-hi)/n is always a float in python2
     sigma = gaussian_fwhm / (np.sqrt(np.log(2) * 2) * 2)
     tbw = 1.0 / sigma / (np.pi * 2)
+    pulse_heights = np.asarray(pulse_heights)
     lo = np.min(pulse_heights) - 3 * gaussian_fwhm
     hi = np.max(pulse_heights) + 3 * gaussian_fwhm
     hist, bins = np.histogram(pulse_heights, np.linspace(lo, hi, n + 1))
@@ -156,7 +158,7 @@ def build_fit_ranges(
     slopes_de_dph = []
 
     for e in e_e:
-        slope_de_dph = cast(float, approx_ecal.energy2dedph(e))
+        slope_de_dph = float(np.squeeze(approx_ecal.energy2dedph(e)))
         if any(all_e < e):
             nearest_below = all_e[all_e < e][-1]
         else:
@@ -232,6 +234,17 @@ def get_model(
     return line.model(has_linear_background=has_linear_background, has_tails=has_tails, prefix=prefix)
 
 
+def fit_line_counts(
+    model: GenericLineModel, bin_centers: NDArray, counts: NDArray, params_update: lmfit.Parameters = lmfit.Parameters()
+) -> LineModelResult:
+    """Fit `model` to a histogram, `counts` at `bin_centers`, with the energy scale fixed (dph_de = 1): what
+    `Channel.linefit` and `Channels.linefit` do once they have histogrammed their column, for anyone holding counts."""
+    params = model.guess(counts, bin_centers=bin_centers, dph_de=1)
+    params["dph_de"].set(1.0, vary=False)
+    params = params.update(params_update)
+    return model.fit(counts, params, bin_centers=bin_centers, minimum_bins_per_fwhm=3)
+
+
 def multifit(
     ph: ArrayLike,
     line_names: Iterable[str],
@@ -259,7 +272,7 @@ def multifit(
         lo, hi = fit_lo_hi[i]
         dP_dE = 1 / slopes_de_dph[i]
         binsize_ph = binsize_ev[i] * dP_dE
-        result = singlefit(ph, name, lo, hi, binsize_ph, dP_dE)
+        result = singlefit(ph, name if name in STANDARD_FEATURES else e_e[i], lo, hi, binsize_ph, dP_dE)
         results.append(result)
         peak_ph.append(result.best_values["peak_ph"])
         eres.append(result.best_values["fwhm"])
@@ -299,12 +312,12 @@ def singlefit(
     nbins = (hi - lo) / binsize_ph
     if nbins > 5000:
         raise ValueError("too damn many bins, dont like running out of memory")
+    ph = np.asarray(ph)
     counts, bin_edges = np.histogram(ph, np.arange(lo, hi, binsize_ph))
     e = bin_edges[:-1] + 0.5 * (bin_edges[1] - bin_edges[0])
-    model = get_model(name)
+    model = name if isinstance(name, GenericLineModel) else get_model(name)
     guess_params = model.guess(counts, bin_centers=e, dph_de=approx_dP_dE)
-    if "Gaussian" not in model.name:
-        guess_params["dph_de"].set(approx_dP_dE, vary=False)
+    guess_params[model.prefix + "dph_de"].set(approx_dP_dE, vary=False)
     result = model.fit(counts, guess_params, bin_centers=e, minimum_bins_per_fwhm=1.5)
     result.energies = e
     return result

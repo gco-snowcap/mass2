@@ -3,6 +3,7 @@ Define RecipeStep and Recipe classes for processing pulse data in a sequence of 
 """
 
 from abc import ABC, abstractmethod
+import dataclasses
 from dataclasses import dataclass
 from typing import Any, overload
 from collections.abc import Iterable, Callable, Sequence
@@ -10,7 +11,7 @@ import polars as pl
 import numpy as np
 import pylab as plt
 from . import pulse_algorithms
-from .misc import PulseDataFramer
+from .misc import PulseDataFramer, extract_column_names_from_polars_expr
 
 
 @dataclass(frozen=True)
@@ -85,11 +86,12 @@ class PretrigMeanJumpFixStep(RecipeStep):
         # pretrigger means, apply the unwrap algorithm, and then restore the original ordering.
         timeorder = df[orderingfield_name].to_numpy()
         already_in_timeorder = np.all(timeorder[1:] >= timeorder[:-1])
-        if not already_in_timeorder:
+        if already_in_timeorder:
+            ptm2 = np.unwrap(ptm1 % self.period, period=self.period)
+        else:
             sort_idx = timeorder.argsort()
             ptm1 = ptm1[sort_idx]
-        ptm2 = np.unwrap(ptm1 % self.period, period=self.period)
-        if not already_in_timeorder:
+            ptm2 = np.unwrap(ptm1 % self.period, period=self.period)
             # The following is an O(N) algorithm,
             # whereas restore_idx = np.argsort(sort_idx) would work, but it takes O(N log N)
             restore_idx = np.empty_like(sort_idx)
@@ -122,6 +124,7 @@ class SummarizeStep(RecipeStep):
     def calc_from_df(self, df: pl.DataFrame, pulseframer: PulseDataFramer | None = None) -> pl.DataFrame:
         """Calculate the summary statistics and return a new DataFrame."""
         assert pulseframer is not None
+        pulseframer.check_rows(len(df))
         rawcol = self.inputs[0]
         summaries = []
         for raw_df in pulseframer.iterate_raw_pulses(chunksize=4096):
@@ -223,7 +226,8 @@ class ColumnAsNumpyMapStep(RecipeStep):
         """Calculate the new column by applying `f` to the input column, returning a new DataFrame."""
         output_col = self.output[0]
         output_segments = []
-        for df_iter in df.select(self.inputs).iter_slices():
+        slices = df.select(self.inputs).iter_slices() if df[self.inputs[0]].dtype.base_type() is pl.Array else [df.select(self.inputs)]
+        for df_iter in slices:
             series1 = df_iter[self.inputs[0]]
             # Have to apply the function differently when series elements are arrays vs scalars
             if series1.dtype.base_type() is pl.Array:
@@ -259,21 +263,30 @@ class CategorizeStep(RecipeStep):
         def categorize_df(df: pl.DataFrame, category_condition_dict: dict[str, pl.Expr], output_col: str) -> pl.DataFrame:
             """returns a series showing which category each pulse is in
             pulses will be assigned to the last category for which the condition evaluates to True"""
-            dtype = pl.Enum(category_condition_dict.keys())
-            physical = np.zeros(len(df), dtype=int)
-            for category_int, (category_str, condition_expr) in enumerate(category_condition_dict.items()):
-                if condition_expr is True or condition_expr.meta.eq(pl.lit(True)):
-                    in_category = np.ones(len(df), dtype=bool)
-                else:
-                    in_category = df.select(condition_expr).fill_null(False).to_numpy().flatten()
-                assert in_category.dtype == bool
-                physical[in_category] = category_int
-            series = pl.Series(name=output_col, values=physical).cast(dtype)
-            df = pl.DataFrame({output_col: series})
-            return df
+            categories = list(category_condition_dict.keys())
+            dtype = pl.Enum(categories)
 
-        df2 = categorize_df(df, self.category_condition_dict, output_col).with_columns(df)
-        return df2
+            # 1. Reverse items to have "last match overwrites" logic, because polars when-then uses first-match logic
+            reversed_items = list(category_condition_dict.items())[::-1]
+            first_cat, first_cond_expr = reversed_items[0]
+
+            # 2. Build the when/then chain dynamically
+            expr: Any = None
+            for cat_str, cond_expr in reversed_items:
+                cond = pl.lit(True) if cond_expr is True else cond_expr.fill_null(False)
+
+                if expr is None:
+                    expr = pl.when(cond).then(pl.lit(cat_str))
+                else:
+                    expr = expr.when(cond).then(pl.lit(cat_str))
+
+            # 3. Default unmatched rows to 0 (the first category)
+            final_expr = expr.otherwise(pl.lit(categories[0]))
+
+            # 4. Execute the entire mapping and cast to Enum in a single Rust multi-threaded pass
+            return df.with_columns(final_expr.cast(dtype).alias(output_col))
+
+        return categorize_df(df, self.category_condition_dict, output_col).with_columns(df)
 
 
 @dataclass(frozen=True)
@@ -286,8 +299,17 @@ class SelectStep(RecipeStep):
 
     def calc_from_df(self, df: pl.DataFrame, pulseframer: PulseDataFramer | None = None) -> pl.DataFrame:
         """Select the given columns and return a new DataFrame."""
-        df2 = df.select(**self.col_expr_dict).with_columns(df)
+        df2 = df.with_columns(**self.col_expr_dict)
         return df2
+
+
+def _exprs_in(value: Any) -> list[pl.Expr]:
+    """Return the polars expressions held directly by a step field (an expression or a dict of them)."""
+    if isinstance(value, pl.Expr):
+        return [value]
+    if isinstance(value, dict):
+        return [v for v in value.values() if isinstance(v, pl.Expr)]
+    return []
 
 
 @dataclass(frozen=True)
@@ -303,7 +325,7 @@ class Recipe(Sequence[RecipeStep]):
     def calc_from_df(self, df: pl.DataFrame, pulseframer: PulseDataFramer | None = None) -> pl.DataFrame:
         "return a dataframe with all the newly calculated info"
         for step in self.steps:
-            df = step.calc_from_df(df, pulseframer).with_columns(df)
+            df = step.calc_from_df(df, pulseframer)
         return df
 
     @classmethod
@@ -353,7 +375,9 @@ class Recipe(Sequence[RecipeStep]):
         ----------
         required_fields : Iterable[str] | str | None
             Steps will be preserved if any of their outputs are among `required_fields`, or if their outputs are
-            found recursively among the inputs to any such steps. If a string, treat as a list of that one string.
+            found recursively among the inputs to (or the columns used in the `good_expr` of) any such steps.
+            Steps without outputs (they modify existing columns in place) are always preserved.
+            If a string, treat as a list of that one string.
             If None, preserve all steps.
 
         drop_debug : bool
@@ -376,15 +400,21 @@ class Recipe(Sequence[RecipeStep]):
             required[:] = True
         else:
             all_fields_out: set[str] = set(required_fields)
+            keep_all_earlier = False
             for istep in range(nsteps - 1, -1, -1):
                 step = self[istep]
-                for field in step.output:
-                    if field in all_fields_out:
-                        required[istep] = True
-                        all_fields_out.update(step.inputs)
-                        break
+                if keep_all_earlier or not step.output or any(field in all_fields_out for field in step.output):
+                    required[istep] = True
+                    all_fields_out.update(step.inputs)
+                    good_expr_names = extract_column_names_from_polars_expr(step.good_expr)
+                    all_fields_out.update(good_expr_names)
+                    if not good_expr_names and not step.good_expr.meta.is_literal():
+                        keep_all_earlier = True
+                    step_exprs = [e for f in dataclasses.fields(step) for e in _exprs_in(getattr(step, f.name))]
+                    if any(e.meta.has_multiple_outputs() for e in step_exprs):
+                        keep_all_earlier = True
 
-        if not np.any(required):
+        if required_fields is not None and not np.any(required):
             # If this error ever because a problem, where user _acutally_ wants an empty series of steps
             # to be a non-err, then add argument `error_on_empty_output=True` to this method.
             raise ValueError("trim_dead_ends found no steps to be preserved")

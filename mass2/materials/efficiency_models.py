@@ -81,7 +81,7 @@ class FilterStack:
             ax = fig.add_subplot(111)
 
         ax.plot(xray_energies_eV, efficiency * 100.0, label="total", lw=2)
-        ax.set_xlabel("Energy (keV)")
+        ax.set_xlabel("Energy (eV)")
         ax.set_ylabel("Efficiency (%)")
         ax.set_title(self.name)
         ax.set_title(f"{self.name} Efficiency")
@@ -119,12 +119,14 @@ class Filter:
             xraydb.material_mu(m, xray_energies_eV, density=d) * t
             for (m, d, t) in zip(self.material, self.density_g_per_cm3, self.thickness_cm)
         ])
-        individual_transmittance = unp.exp(-optical_depth)
+        exp_fn = getattr(unp, "exp")
+        individual_transmittance = exp_fn(-optical_depth)
         transmittance = np.prod(individual_transmittance, axis=0)
         if self.absorber:
             efficiency = (1.0 - transmittance) * self.fill_fraction
         else:
-            efficiency = (transmittance * self.fill_fraction) + (1.0 - self.fill_fraction)
+            unfilled = ufloat(1.0, 1e-8) - self.fill_fraction
+            efficiency = (transmittance * self.fill_fraction) + unfilled
         if uncertain:
             return efficiency
         else:
@@ -245,8 +247,8 @@ def AlFilmWithPolymer(
 
     arbE = 5000.0  # an arbitrary energy (5 keV) is used to get answers from material_mu_components()
     oxide_dict = xraydb.material_mu_components("sapphire", arbE)
-    oxide_thickness_nm = num_oxidized_surfaces * 3.0  # assume 3 nm per oxidized surface
     oxide_material = oxide_dict["elements"]
+    oxide_thickness_nm = np.repeat(num_oxidized_surfaces * 3.0, len(oxide_material))
     oxide_mass_fractions = np.array([oxide_dict[x][0] * oxide_dict[x][1] / oxide_dict["mass"] for x in oxide_material])
     if oxide_density_g_per_cm3 is None:
         oxide_density_g_per_cm3 = oxide_dict["density"] * np.ones(len(oxide_material))

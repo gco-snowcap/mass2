@@ -7,6 +7,7 @@ import numpy as np
 import polars as pl
 import pylab as plt
 import hashlib
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from numba import njit
@@ -14,6 +15,7 @@ from numba import njit
 # import pyarrow as pa
 from .channel import Channel, ChannelHeader
 from .noise_channel import NoiseChannel
+from .noise_algorithms import EmpiricalToeplitzNoiseModel, NoiseModel
 from . import misc
 
 
@@ -81,7 +83,8 @@ class TriggerResult:
 
         # trigger indices (raw) → restrict to plotted window → convert to decimated indices
         trig_inds_raw = (
-            pl.DataFrame({"trig_inds": self.trig_inds})
+            pl
+            .DataFrame({"trig_inds": self.trig_inds})
             .filter(pl.col("trig_inds").is_between(raw_start, raw_stop))
             .to_series()
             .to_numpy()
@@ -137,12 +140,18 @@ class TriggerResult:
             npre + npost,
             max_noise_triggers=1000,
         )
+        try:
+            noise_model: NoiseModel = noise.model_noise(pulse_length=npre + npost)
+        except ValueError:
+            acorr = np.zeros(npre + npost, dtype=float)
+            acorr[0] = 1.0
+            noise_model = EmpiricalToeplitzNoiseModel(acorr, len(acorr))
         inds = self.trig_inds[self.trig_inds > npre]
         inds = inds[inds < (len(self.data_source.data) - npre - npost)]  # ensure all inds inbounds
         pulses = gather_pulses_from_inds_numpy_contiguous(self.data_source.data, npre=npre, nsamples=npre + npost, inds=inds)
         assert pulses.shape[0] == len(inds), "pulses and trig_inds must have the same length"
         if invert:
-            df = pl.DataFrame({"pulse": pulses * -1, "framecount": inds})
+            df = pl.DataFrame({"pulse": -np.maximum(pulses, -32767), "framecount": inds})
         else:
             df = pl.DataFrame({"pulse": pulses, "framecount": inds})
         ch_header = ChannelHeader(
@@ -154,7 +163,9 @@ class TriggerResult:
             npre + npost,
             self.data_source.header_df,
         )
-        ch = Channel(df, ch_header, npulses=len(pulses), noise=noise)
+        ch = Channel(
+            df, ch_header, npulses=len(pulses), noise=noise_model, pulseframer=misc.PulseDataFromNumpy(df["pulse"].to_numpy())
+        )
         return ch
 
     def to_channel_mmap(
@@ -171,6 +182,12 @@ class TriggerResult:
             npre + npost,
             max_noise_triggers=1000,
         )
+        try:
+            noise_model: NoiseModel = noise.model_noise(pulse_length=npre + npost)
+        except ValueError:
+            acorr = np.zeros(npre + npost, dtype=float)
+            acorr[0] = 1.0
+            noise_model = EmpiricalToeplitzNoiseModel(acorr, len(acorr))
         inds = self.trig_inds[self.trig_inds > npre]  # ensure all inds inbounds
         inds = inds[inds < (len(self.data_source.data) - npre - npost)]  # ensure all inds inbounds
         pulses = gather_pulses_from_inds_numpy_contiguous_mmap_with_cache(
@@ -182,7 +199,7 @@ class TriggerResult:
             verbose=verbose,
         )
         if invert:
-            df = pl.DataFrame({"pulse": pulses * -1, "framecount": inds})
+            df = pl.DataFrame({"pulse": -np.maximum(pulses, -32767), "framecount": inds})
         else:
             df = pl.DataFrame({"pulse": pulses, "framecount": inds})
         ch_header = ChannelHeader(
@@ -194,7 +211,9 @@ class TriggerResult:
             npre + npost,
             self.data_source.header_df,
         )
-        ch = Channel(df, ch_header, npulses=len(pulses), noise=noise)
+        ch = Channel(
+            df, ch_header, npulses=len(pulses), noise=noise_model, pulseframer=misc.PulseDataFromNumpy(df["pulse"].to_numpy())
+        )
         return ch
 
     # def to_summarized_channel(
@@ -280,7 +299,8 @@ class TrueBqBin:
         bin_path = Path(bin_path)
         try:
             # for when it's named like dev2_ai6
-            channel_number = int(str(bin_path.parent)[-1])
+            folder = bin_path.parent.name
+            channel_number = int(folder[len(folder.rstrip("0123456789")) :])
         except ValueError:
             # for when it's named like 2A
             def bay2int(bay: str) -> int:
@@ -420,7 +440,7 @@ def fasttrig_filter_trigger(data: NDArray, filter_in: NDArray, threshold: float,
     c = cache @ filter
     j = 2
     ready = False
-    prog_step = jmax // 100
+    prog_step = max(jmax // 100, 1)
     prog_ticks = 0
     while j <= jmax:
         if j % prog_step == 0:
@@ -457,12 +477,14 @@ def gather_pulses_from_inds_numpy_contiguous_mmap(
     assert all(inds > npre), "all inds must be greater than npre"
     assert all(inds < (len(data) - nsamples)), "all inds must be less than len(data) - nsamples"
     offsets = inds - npre  # shift by npre to start at correct offset
-    pulses = np.memmap(filename, dtype=np.int16, mode="w+", shape=(len(offsets), nsamples))
+    partial = str(filename) + ".partial"
+    pulses = np.memmap(partial, dtype=np.int16, mode="w+", shape=(len(offsets), nsamples))
     for i, offset in enumerate(offsets):
         pulses[i, :] = data[offset : offset + nsamples]
     pulses.flush()
     # re-open the mmap to ensure it is read-only
     del pulses
+    os.replace(partial, filename)
     pulses = np.memmap(filename, dtype=np.int16, mode="r", shape=(len(offsets), nsamples))
     return pulses
 
@@ -513,7 +535,7 @@ def filter_and_residual_rms(
     template /= np.linalg.norm(template)
     for i in range(len(trig_inds)):
         j = trig_inds[i]
-        pulse = data[j - npre : j + nsamples - npre] * polarity
+        pulse = data[j - npre : j + nsamples - npre] * float(polarity)
         pulse -= pulse.mean()
         filt_value[i] = chosen_filter @ pulse
         filt_value_template[i] = template @ pulse
@@ -567,7 +589,16 @@ def _fasttrig_filter_trigger_with_cache(
     """Apply a filter to the data and return trigger indices where the filter output crosses the threshold, using a cache."""
     bin_full_path = Path(bin_path).absolute()
     actual_n_samples = min(len(data), limit_samples)
-    to_hash_str = str(filter_in) + str(threshold) + str(actual_n_samples) + str(bin_full_path)
+    filter_hash = hashlib.sha256(np.asarray(filter_in, dtype=np.float64).tobytes()).hexdigest()
+    st = bin_full_path.stat()
+    to_hash_str = "|".join([
+        filter_hash,
+        repr(float(threshold)),
+        str(actual_n_samples),
+        str(bin_full_path),
+        str(st.st_size),
+        str(st.st_mtime_ns),
+    ])
     key = hashlib.sha256(to_hash_str.encode()).hexdigest()
     fname = f".{key}.truebq_trigger_cache.npy"
     cache_dir_path = bin_full_path.parent / "_truebq_bin_cache"
@@ -594,7 +625,8 @@ def gather_pulses_from_inds_numpy_contiguous_mmap_with_cache(
     inds = inds[inds > npre]  # ensure all inds inbounds
     inds = inds[inds < (len(data) - nsamples)]  # ensure all inds inbounds
     inds_hash = hashlib.sha256(inds.tobytes()).hexdigest()
-    to_hash_str = str(npre) + str(nsamples) + str(bin_full_path) + inds_hash
+    st = bin_full_path.stat()
+    to_hash_str = str(npre) + str(nsamples) + str(bin_full_path) + inds_hash + str(st.st_size) + str(st.st_mtime_ns)
     key = hashlib.sha256(to_hash_str.encode()).hexdigest()
     fname = f".{key}.truebq_pulse_cache.npy"
     cache_dir_path = bin_full_path.parent / "_truebq_bin_cache"

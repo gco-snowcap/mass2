@@ -142,7 +142,7 @@ class NISTXrayDBFile:
         files downloaded using NISTXrayDBRetrieve. If the list is empty (the
         default), then the file named by self.DEFAULT_FILENAME will be used."""
 
-        self.lines = {}
+        self.lines: dict[str, NISTXrayLine] = {}
         self.alllines = set()
 
         if not filenames:
@@ -159,13 +159,15 @@ class NISTXrayDBFile:
 
             while True:
                 line = fp.readline()
-                if "Theory" in line and "Blend" in line and "Ref." in line:
+                if not line or ("Theory" in line and "Blend" in line and "Ref." in line):
                     break
 
             for textline in fp.readlines():
                 try:
                     xrayline = NISTXrayLine(textline)
-                    self.lines[xrayline.name] = xrayline
+                    old = self.lines.get(xrayline.name)
+                    if old is None or xrayline.peak_unc < old.peak_unc:
+                        self.lines[xrayline.name] = xrayline
                     self.alllines.add(xrayline)
                 except Exception:
                     continue
@@ -188,7 +190,7 @@ class NISTXrayDBFile:
         "LG1": "L2N4",
     }
 
-    def get_lines_by_type(self, linetype: str) -> tuple["NISTXrayLine"]:
+    def get_lines_by_type(self, linetype: str) -> tuple["NISTXrayLine", ...]:
         """Return a tuple containing all lines of a certain type, e.g., "KL3".
         See self.LINE_NICKNAMES for some known line "nicknames"."""
         linetype = linetype.upper()
@@ -198,7 +200,7 @@ class NISTXrayDBFile:
             linetype = linetype.replace("BETA", "B")
         elif "GAMMA" in linetype:
             linetype = linetype.replace("GAMMA", "G")
-        linetype = self.LINE_NICKNAMES.get(linetype, linetype)
+        linetype = {k.upper(): v for k, v in self.LINE_NICKNAMES.items()}.get(linetype, linetype)
         lines = []
         for element in ELEMENTS:
             linename = f"{element} {linetype}"
@@ -230,12 +232,10 @@ class NISTXrayDBFile:
         key = f"{element} {line}"
         if key in self.lines:
             return self.lines[key]
-        lcline = line.lower()
-        lcline = lcline.replace("alpha", "a")
-        lcline = lcline.replace("beta", "b")
-        lcline = lcline.replace("gamma", "g")
-        if lcline in self.LINE_NICKNAMES:
-            key = f"{element} {self.LINE_NICKNAMES[lcline]}"
+        nicknames = {k.upper(): v for k, v in self.LINE_NICKNAMES.items()}
+        line = line.replace("ALPHA", "A").replace("BETA", "B").replace("GAMMA", "G")
+        if line in nicknames:
+            key = f"{element} {nicknames[line]}"
             return self.lines[key]
         raise KeyError(f"{key} is not a known line or line nickname")
 
@@ -320,8 +320,8 @@ def plot_line_uncertainties() -> None:
             plt.xlabel("Line energy (eV)")
         if i % NX == 0:
             plt.ylabel("Line uncertainty (eV)")
-        plt.ylim([1e-3, 10])
-        plt.xlim([100, 3e4])
+        plt.ylim(1e-3, 10)
+        plt.xlim(100, 3e4)
 
     for line in db.lines.values():
         if line.transition not in transitions:
@@ -363,7 +363,7 @@ def plot_line_energies() -> None:
         e = [line.peak for line in lines]
         plt.loglog(z, e, "o-", color=cm(float(i) / len(transitions)), label=linetype)
     plt.legend(loc="upper left")
-    plt.xlim([6, 100])
+    plt.xlim(6, 100)
     plt.grid()
     r = list(range(6, 22)) + list(range(22, 43, 2)) + list(range(45, 75, 3)) + list(range(75, 100, 5))
     plt.xticks(r, ["\n".join([ELEMENTS[i], str(i)]) for i in r])

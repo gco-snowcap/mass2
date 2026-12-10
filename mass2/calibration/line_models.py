@@ -81,7 +81,7 @@ def _smear_exponential_tail(
     rawspectrum = cleanspectrum_fn(x_wide)
     ft = np.fft.rfft(rawspectrum)
 
-    filter_effect_fourier = np.ones_like(ft) - P_tailfrac
+    filter_effect_fourier = np.ones_like(ft, dtype=np.complex128) - P_tailfrac
     P_tailfrac_hi = P_tailfrac * P_tailshare_hi
     P_tailfrac_lo = P_tailfrac - P_tailfrac_hi
     if P_tailfrac_lo > 1e-6:
@@ -186,6 +186,7 @@ class MLEModel(lmfit.Model):
         if "weights" in kwargs and kwargs["weights"] is not None:
             msg = "MLEModel assumes Poisson-distributed data; cannot use weights other than None"
             raise Exception(msg)
+        kwargs.setdefault("scale_covar", False)
         result = self._fit(*args, **kwargs)
         result.__class__ = LineModelResult
         result._validate_bins_per_fwhm(minimum_bins_per_fwhm)
@@ -212,26 +213,18 @@ class MLEModel(lmfit.Model):
         return result
 
 
+class _CompositeMetadataMixin:
+    shortname: str = ""
+    peak_prefix: str = ""
+    peak_energy: float = 0.0
+
+
 # first parent has precedence for repeated method (eg fit)
-class CompositeMLEModel(MLEModel, lmfit.CompositeModel):
+class CompositeMLEModel(MLEModel, lmfit.CompositeModel, _CompositeMetadataMixin):
     """A version of lmfit.CompositeModel that uses Maximum Likelihood weights
     in place of chisq, as described in: doi:10.1007/s10909-014-1098-4
     "Maximum-Likelihood Fits to Histograms for Improved Parameter Estimation"
     """
-
-    def _residual(self, params: lmfit.Parameters, data: NDArray | None, weights: NDArray | None, **kwargs: Any) -> NDArray:
-        """Calculate the chi_MLE^2 value from Joe Fowler's Paper
-        doi:10.1007/s10909-014-1098-4 Maximum-Likelihood Fits to Histograms for Improved Parameter Estimation
-        """
-        y = self.eval(params, **kwargs)
-        if data is None:
-            return y
-        r2 = y - data
-        nonzero = data > 0
-        r2[nonzero] += data[nonzero] * np.log((data / y)[nonzero])
-        vals = (2 * r2) ** 0.5
-        vals[y < data] *= -1
-        return vals
 
     def __add__(self, other: lmfit.Model) -> "CompositeMLEModel":
         """Sum of two models"""
@@ -250,7 +243,7 @@ class CompositeMLEModel(MLEModel, lmfit.CompositeModel):
         return CompositeMLEModel(self, other, lmfit.model.operator.truediv)
 
 
-class GenericLineModel(MLEModel):
+class GenericLineModel(MLEModel, _CompositeMetadataMixin):
     """A generic line model for fitting spectral lines."""
 
     def __init__(
@@ -326,13 +319,8 @@ class GenericLineModel(MLEModel):
                 def cleanspectrum_fn(x: ArrayLike) -> NDArray:
                     return self.spect.pdf(x, instrument_gaussian_fwhm=fwhm)
 
-                # tail_tau* is in energy units but has to be converted to the same units as `bin_centers`
-                tail_arbs_lo = tail_tau * dph_de
-                tail_arbs_hi = tail_tau_hi * dph_de
-                spectrum = _smear_exponential_tail(
-                    cleanspectrum_fn, energy, fwhm, tail_frac, tail_arbs_lo, tail_share_hi, tail_arbs_hi
-                )
-                scale_factor = integral * bin_width * dph_de
+                spectrum = _smear_exponential_tail(cleanspectrum_fn, energy, fwhm, tail_frac, tail_tau, tail_share_hi, tail_tau_hi)
+                scale_factor = integral * bin_width / dph_de
                 r = _scale_add_bg(spectrum, scale_factor, background, bg_slope)
                 if any(np.isnan(r)) or any(r < 0):
                     raise ValueError("some entry in r is nan or negative")
@@ -385,10 +373,20 @@ class GenericLineModel(MLEModel):
             self.set_param_hint("tail_share_hi", value=0, min=0, max=1, vary=False)
             self.set_param_hint("tail_tau_hi", value=nominal_peak_energy / 200, min=0, max=nominal_peak_energy / 10, vary=False)
 
-    def guess(self, data: ArrayLike, bin_centers: ArrayLike, dph_de: float, **kwargs: Any) -> lmfit.Parameters:
-        "Guess values for the peak_ph, integral, and background."
+    def guess(
+        self,
+        data: ArrayLike,
+        x: ArrayLike | None = None,
+        dph_de: float | None = None,
+        *,
+        bin_centers: ArrayLike | None = None,
+        **kwargs: Any,
+    ) -> lmfit.Parameters:
+        """Guess values for the peak_ph, integral, and background."""
+        assert dph_de is not None, "dph_de must be provided to guess()"
         data = np.asarray(data)
-        bin_centers = np.asarray(bin_centers)
+        # bin_centers was the typical name, but it's not compatible with the base class, so change to `x`
+        bin_centers = np.asarray(x) if bin_centers is None else np.asarray(bin_centers)
         order_stat = np.array(data.cumsum(), dtype=float) / data.sum()
 
         def percentiles(p: float) -> NDArray:
@@ -396,7 +394,7 @@ class GenericLineModel(MLEModel):
             return bin_centers[(order_stat > p).argmax()]
 
         fwhm_arb = 0.7 * (percentiles(0.75) - percentiles(0.25))
-        peak_ph = bin_centers[data.argmax()]
+        peak_ph = bin_centers[np.argmax(data)]
         if len(data) > 20:
             # Ensure baseline guess > 0 (see Issue #152). Guess at least 1 background across all bins
             baseline = max(data[0:10].mean(), 1.0 / len(data))
@@ -411,6 +409,8 @@ class GenericLineModel(MLEModel):
 
 class LineModelResult(lmfit.model.ModelResult):
     """like lmfit.model.Model result, but with some convenient plotting functions for line spectra fits"""
+
+    energies: NDArray | None = None
 
     def _compact_fit_report(self) -> str:
         """A compact fit report suitable for annotating a plot"""
@@ -442,7 +442,7 @@ class LineModelResult(lmfit.model.ModelResult):
             ax = plt.gca()
         ax = lmfit.model.ModelResult.plot_fit(self, ax=ax, xlabel=xlabel, ylabel=ylabel)
         if title is not None:
-            plt.title(title)
+            ax.set_title(title)
         ax.text(
             0.05,
             0.95,
@@ -491,29 +491,33 @@ class LineModelResult(lmfit.model.ModelResult):
 
     def _validate_bins_per_fwhm(self, minimum_bins_per_fwhm: float) -> None:
         """Validate that the bin size is small enough compared to the fitted FWHM to prevent approximation problems."""
+        assert self.userkws is not None
         if "bin_centers" not in self.userkws:
             return  # i guess someone used this for a non histogram fit
         if not VALIDATE_BIN_SIZE:
             return
         bin_centers = self.userkws["bin_centers"]
         bin_size = bin_centers[1] - bin_centers[0]
-        for iComp in self.components:
-            prefix = iComp.prefix
-            dphde = f"{prefix}dph_de"
-            fwhm = f"{prefix}fwhm"
-            if (dphde in self.params) and (fwhm in self.params):
-                bin_size_energy = bin_size / self.params[dphde]
-                instrument_gaussian_fwhm = self.params[fwhm].value
-                minimum_fwhm_energy = iComp.spect.minimum_fwhm(instrument_gaussian_fwhm)
-                bins_per_fwhm = minimum_fwhm_energy / bin_size_energy
-                if bins_per_fwhm < minimum_bins_per_fwhm:
-                    msg = f"""bins are too large.
-Bin size (energy units) = {bin_size_energy:.3g}, fit FWHM (energy units) = {instrument_gaussian_fwhm:.3g}
-Minimum FWHM accounting for narrowest Lorentzian in spectrum (energy units) = {minimum_fwhm_energy:.3g}
-Bins per FWHM = {bins_per_fwhm:.3g}, Minimum Bins per FWHM = {minimum_bins_per_fwhm:.3g}
-To avoid this error:
-1. use smaller bins, or
-2. pass a smaller value of `minimum_bins_per_fwhm` to .fit, or
-3. set `mass2.calibration.line_models.VALIDATE_BIN_SIZE = False`.
-See https://github.com/usnistgov/mass/issues/162 for discussion on this issue"""
-                    raise ValueError(msg)
+
+        components = getattr(self, "components", None)
+        if components is not None:
+            for iComp in components:
+                prefix = iComp.prefix
+                dphde = f"{prefix}dph_de"
+                fwhm = f"{prefix}fwhm"
+                if (dphde in self.params) and (fwhm in self.params):
+                    bin_size_energy = bin_size / self.params[dphde]
+                    instrument_gaussian_fwhm = self.params[fwhm].value
+                    minimum_fwhm_energy = iComp.spect.minimum_fwhm(instrument_gaussian_fwhm)
+                    bins_per_fwhm = minimum_fwhm_energy / bin_size_energy
+                    if bins_per_fwhm < minimum_bins_per_fwhm:
+                        msg = f"""bins are too large.
+    Bin size (energy units) = {bin_size_energy:.3g}, fit FWHM (energy units) = {instrument_gaussian_fwhm:.3g}
+    Minimum FWHM accounting for narrowest Lorentzian in spectrum (energy units) = {minimum_fwhm_energy:.3g}
+    Bins per FWHM = {bins_per_fwhm:.3g}, Minimum Bins per FWHM = {minimum_bins_per_fwhm:.3g}
+    To avoid this error:
+    1. use smaller bins, or
+    2. pass a smaller value of `minimum_bins_per_fwhm` to .fit, or
+    3. set `mass2.calibration.line_models.VALIDATE_BIN_SIZE = False`.
+    See https://github.com/usnistgov/mass/issues/162 for discussion on this issue"""
+                        raise ValueError(msg)

@@ -22,9 +22,10 @@ def recordDtype(offVersion: str, nBasis: int, descriptive_coefs_names: bool = Tr
     For True, the names will be `derivLike`, `pulseLike`, and if nBasis>3, also `extraCoefs`
     For False, they will all have the single name `coefs`. False is to make implementing recordXY and other
     methods that want access to all coefs simultaneously easier"""
+    dt_list: list[tuple[str, type] | tuple[str, type, int]] = []
     if offVersion in {"0.1.0", "0.2.0"}:
         # start of the dtype is identical for all cases
-        dt_list: list[tuple[str, type] | tuple[str, type, int]] = [
+        dt_list = [
             ("recordSamples", np.int32),
             ("recordPreSamples", np.int32),
             ("framecount", np.int64),
@@ -71,12 +72,15 @@ def readJsonString(f: io.BufferedReader) -> str:
 class OffFile:
     """
     Working with an OFF file:
+
+    ```python
     off = OffFile("filename")
     print off.dtype # show the fields available
     off[0] # get record 0
     off[0]["coefs"] # get the model coefs for record 0
     x,y = off.recordXY(0)
     plot(x,y) # plot record 0
+    ```
     """
 
     def __init__(self, filename: str):
@@ -84,7 +88,7 @@ class OffFile:
         with open(self.filename, "rb") as f:
             self.headerString = readJsonString(f)
             # self.headerStringLength = f.tell() # doesn't work on windows because readline uses a readahead buffer
-            self.headerStringLength = len(self.headerString)
+            self.headerStringLength = len(self.headerString.encode("utf-8"))
         self.header = json.loads(self.headerString)
         self.dtype = recordDtype(self.header["FileFormatVersion"], self.header["NumberOfBases"])
         self._dtype_non_descriptive = recordDtype(
@@ -97,7 +101,8 @@ class OffFile:
         # Otherwise, we don't know any way to estimate subframe divisions. (But add it if you think of any!)
         self.subframediv: int | None = None
         try:
-            self.subframediv = self.header["ReadoutInfo"]["Subframedivisions"]
+            ri = self.header["ReadoutInfo"]
+            self.subframediv = ri["SubframeDivisions"] if "SubframeDivisions" in ri else ri["Subframedivisions"]
         except KeyError:
             try:
                 if self.header["CreationInfo"]["SourceName"] == "Lancero":

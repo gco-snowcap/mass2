@@ -2,28 +2,29 @@
 Tools for rough calibration of pulse heights to energies
 """
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 from numpy.typing import NDArray, ArrayLike
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import dataclasses
 import numpy as np
-import pylab as plt  # type: ignore
+import pylab as plt
 import polars as pl
 from matplotlib.axes._axes import Axes
 from numpy import float32, ndarray
 from numpy.polynomial import Polynomial
-from scipy.optimize._optimize import OptimizeResult  # type: ignore
+from scipy.optimize._optimize import OptimizeResult
 import scipy as sp
 import itertools
 
 import mass2
-from .channel import Channel
+from .channel import Channel, AnchorLine
 from .recipe import RecipeStep
-from .misc import alwaysTrue, PulseDataFramer
+from .misc import PulseDataFramer
 
 # from . import rough_cal
 from mass2.calibration.algorithms import line_names_and_energies
+from mass2.calibration import EnergyCalibration
 
 
 def rank_3peak_assignments(
@@ -55,7 +56,8 @@ def rank_3peak_assignments(
     df1 = df1.filter((pl.col("e0") < pl.col("e1")).and_(pl.col("ph0") < pl.col("ph1")))
     # 2) the gain slope must be negative
     df1 = (
-        df1.with_columns(gain1=pl.col("ph1") / pl.col("e1"))
+        df1
+        .with_columns(gain1=pl.col("ph1") / pl.col("e1"))
         .with_columns(gain_slope=(pl.col("gain1") - pl.col("gain0")) / (pl.col("ph1") - pl.col("ph0")))
         .filter(pl.col("gain_slope") < 0)
     )
@@ -116,12 +118,16 @@ class BestAssignmentPfitGainResult:
 
     def phzerogain(self) -> float:
         """Find the pulse height where the gain goes to zero.
-        Quadratic fits should have two roots, we want the positive one; if they are complex, choose the real part."""
+        Quadratic fits should have two roots, we want the positive one; if they are complex, return inf."""
         # the pulse height at which the gain is zero
         # for now I'm counting on the roots being ordered, we want the positive root where gain goes zero
         # since our function is invalid outside that range
         if self.pfit_gain.degree() == 2:
-            return np.real(self.pfit_gain.roots()[1])
+            roots = self.pfit_gain.roots()
+            if np.iscomplexobj(roots):
+                return np.inf
+            positive = roots[np.real(roots) > 0]
+            return positive[0] if len(positive) > 0 else roots[1]
         elif self.pfit_gain.degree() == 1:
             return self.pfit_gain.roots()[0]
         else:
@@ -151,9 +157,10 @@ class BestAssignmentPfitGainResult:
         # and given that we've selected for well formed calibrations,
         # we know which root we want
         cba = self.pfit_gain.convert().coef
-        c, bb, a = cba * np.asarray(energy)
+        cba = np.pad(cba, (0, 3 - len(cba)))
+        c, bb, a = np.multiply.outer(cba, np.asarray(energy))
         b = bb - 1
-        ph = (-b - np.sqrt(b**2 - 4 * a * c)) / (2 * a)
+        ph = 2 * c / (-b + np.sqrt(b**2 - 4 * a * c))
         return ph
 
     def _energy2ph_deg1(self, energy: ArrayLike) -> NDArray:
@@ -301,7 +308,7 @@ class SmoothedLocalMaximaResult:
 def smooth_hist_with_gauassian_by_fft(hist: ndarray, fwhm_in_bin_number_units: float) -> ndarray:
     """Smooth a histogram by convolution with a Gaussian, using FFTs."""
     kernel = smooth_hist_with_gauassian_by_fft_compute_kernel(len(hist), fwhm_in_bin_number_units)
-    y = np.fft.irfft(np.fft.rfft(hist) * kernel)
+    y = np.fft.irfft(np.fft.rfft(hist) * kernel, n=len(hist))
     return y
 
 
@@ -323,7 +330,7 @@ def hist_smoothed(
     pulse_heights = pulse_heights.astype(np.float64)
     # convert to float64 to avoid wrapping subtraction and platform specific behavior regarding uint16s
     # linux CI will throw errors, while windows does not, but maybe is just silently wrong?
-    assert len(pulse_heights > 10), "not enough pulses"
+    assert len(pulse_heights) > 10, "not enough pulses"
     if bin_edges is None:
         n = 128 * 1024
         lo = (np.min(pulse_heights) - 3 * fwhm_pulse_height_units).astype(np.float64)
@@ -350,6 +357,8 @@ def local_maxima(y: ndarray) -> tuple[ndarray, ndarray]:
             local_minima_inds.append(i)
             increasing = True
     # increasing starts false, so we always start with a miniumum
+    if not increasing and local_maxima_inds:
+        local_minima_inds.append(len(y) - 1)
     return np.array(local_maxima_inds), np.array(local_minima_inds)
 
 
@@ -360,7 +369,7 @@ def peakfind_local_maxima_of_smoothed_hist(
 ) -> SmoothedLocalMaximaResult:
     """Find local maxima in a smoothed histogram of pulse heights."""
     pulse_heights = pulse_heights.astype(np.float64)
-    assert len(pulse_heights > 10), "not enough pulses"
+    assert len(pulse_heights) > 10, "not enough pulses"
     smoothed_counts, bin_edges, counts = hist_smoothed(pulse_heights, fwhm_pulse_height_units, bin_edges)
     bin_centers, _step_size = mass2.misc.midpoints_and_step_size(bin_edges)
     local_maxima_inds, local_minima_inds = local_maxima(smoothed_counts)
@@ -394,6 +403,7 @@ def find_local_maxima(pulse_heights: ArrayLike, gaussian_fwhm: float) -> Any:
     # The above ensures that lo & hi are floats, so that (lo-hi)/n is always a float in python2
     sigma = gaussian_fwhm / (np.sqrt(np.log(2) * 2) * 2)
     tbw = 1.0 / sigma / (np.pi * 2)
+    pulse_heights = np.asarray(pulse_heights)
     lo = np.min(pulse_heights) - 3 * gaussian_fwhm
     hi = np.max(pulse_heights) + 3 * gaussian_fwhm
     hist, bins = np.histogram(pulse_heights, np.linspace(lo, hi, n + 1))
@@ -458,7 +468,7 @@ def find_optimal_assignment(ph: ArrayLike, e: ArrayLike) -> tuple[float, NDArray
     return rms_e_residual[ind], pha[ind]
 
 
-def find_optimal_assignment_height_info(ph: ArrayLike, e: ArrayLike, line_heights_allowed: ArrayLike) -> tuple[float, NDArray]:
+def find_optimal_assignment_height_info(ph: ArrayLike, e: ArrayLike, line_heights_allowed: list[list[int]]) -> tuple[float, NDArray]:
     """Find the optimal assignment of pulse heights to energies by minimizing the RMS error in a local linearity test,
     while respecting constraints on which pulse heights can be assigned to which energies."""
     # ph is a list of peak heights longer than e
@@ -468,15 +478,20 @@ def find_optimal_assignment_height_info(ph: ArrayLike, e: ArrayLike, line_height
     # when given 3 or less energies to match, use the largest peaks in peak order
     ph = np.asarray(ph)
     e = np.asarray(e)
-    line_heights_allowed = np.asarray(line_heights_allowed)
     assert len(e) >= 1
     if len(e) <= 2:
-        return 0, np.array(sorted(ph[: len(e)]))
+        order = np.argsort(ph, kind="stable")
+        allowed = [
+            c for c in itertools.combinations(range(len(ph)), len(e)) if all(c[j] in line_heights_allowed[j] for j in range(len(e)))
+        ]
+        if not allowed:
+            raise Exception("no assignment found satisfying peak height info")
+        best = min(allowed, key=lambda c: int(order[list(c)].sum()))
+        return 0, ph[order[list(best)]]
 
     rms_e_residual, pha, pha_inds = rank_assignments(ph, e)
     best_ind = None
     best_rms_residual = np.inf
-    print(f"{e=}")
     for i_assign in range(len(rms_e_residual)):
         rms_e_candidate = rms_e_residual[i_assign]
         # pha[i,:] is one choice of len(e) values from ph to assign to e
@@ -484,20 +499,13 @@ def find_optimal_assignment_height_info(ph: ArrayLike, e: ArrayLike, line_height
         if rms_e_candidate > best_rms_residual:
             continue
         # check if peaks mathch height info
-        print(f"{pha_inds_candidate=}")
-        print(f"{line_heights_allowed=}")
         failed_line_height_check = False
         for j in range(len(e)):
             if pha_inds_candidate[j] not in line_heights_allowed[j]:
                 failed_line_height_check = True
-                print("not allowed")
-                a = pha_inds_candidate[j]
-                b = line_heights_allowed[j]
-                print(f"{a=} {b=}")
                 break
         if failed_line_height_check:
             continue
-        print("is new best!")
         best_rms_residual = rms_e_candidate
         best_ind = i_assign
     if best_ind is None:
@@ -509,7 +517,10 @@ def find_optimal_assignment2(ph: ArrayLike, e: ArrayLike, line_names: list[str])
     """Find the optimal assignment of pulse heights to energies by minimizing the RMS error in a local linearity test,
     and fit a polynomial gain curve to the result."""
     ph = np.asarray(ph)
-    e = np.asarray(e)
+    order = np.argsort(e, kind="stable")
+    e = np.asarray(e)[order]
+    line_names = list(line_names)
+    line_names = [line_names[i] for i in order]
     rms_e_residual, pha = find_optimal_assignment(ph, e)
     if e[0] == 0:
         raise ValueError("cannot use energy=0 points to learn gain based calibration")
@@ -533,14 +544,18 @@ def find_optimal_assignment2(ph: ArrayLike, e: ArrayLike, line_names: list[str])
 
 
 def find_optimal_assignment2_height_info(
-    ph: ArrayLike, e: ArrayLike, line_names: list[str], line_heights_allowed: ArrayLike
+    ph: ArrayLike, e: ArrayLike, line_names: list[str], line_heights_allowed: list[list[int]]
 ) -> BestAssignmentPfitGainResult:
     """Find the optimal assignment of pulse heights to energies by minimizing the RMS error in a local linearity test,
     while respecting constraints on which pulse heights can be assigned to which energies,
     and fit a polynomial gain curve to the result."""
+    order = np.argsort(e, kind="stable")
+    e = np.asarray(e)[order]
+    line_names = list(line_names)
+    line_names = [line_names[i] for i in order]
+    line_heights_allowed = [line_heights_allowed[i] for i in order]
     rms_e_residual, pha = find_optimal_assignment_height_info(ph, e, line_heights_allowed)
     ph = np.asarray(ph)
-    e = np.asarray(e)
     gain = pha / e
     deg = min(len(e) - 1, 2)
     if deg == 0:
@@ -581,6 +596,9 @@ def find_best_residual_among_all_possible_assignments2(ph: ndarray, e: ndarray, 
     and return the one with the lowest RMS residual in energy after fitting a 2nd degree polynomial gain curve.
     Return as a BestAssignmentPfitGainResult object.
     """
+    order = np.argsort(e, kind="stable")
+    e = np.asarray(e)[order]
+    names = [names[i] for i in order]
     (
         best_rms_residual,
         best_ph_assigned,
@@ -603,9 +621,11 @@ def find_best_residual_among_all_possible_assignments2(ph: ndarray, e: ndarray, 
 def find_best_residual_among_all_possible_assignments(ph: ndarray, e: ndarray) -> tuple[float, ndarray, ndarray, ndarray, Polynomial]:
     """Try all possible assignments of pulse heights to energies,
     and return the one with the lowest RMS residual in energy after fitting a 2nd degree polynomial gain curve.
+    The returned arrays follow ascending energy order.
     """
     assert len(ph) >= len(e)
     ph = np.sort(ph)
+    e = np.sort(e)
     assignments_inds = itertools.combinations(np.arange(len(ph)), len(e))
     best_rms_residual = np.inf
     best_ph_assigned = np.array([])
@@ -616,7 +636,7 @@ def find_best_residual_among_all_possible_assignments(ph: ndarray, e: ndarray) -
         assignment_inds = np.array(indices)
         ph_assigned = np.array(ph[assignment_inds])
         residual_e, pfit_gain = find_pfit_gain_residual(ph_assigned, e)
-        rms_residual = mass2.misc.root_mean_squared(residual_e)
+        rms_residual = float(mass2.misc.root_mean_squared(residual_e))
         if rms_residual < best_rms_residual:
             best_rms_residual = rms_residual
             best_ph_assigned = ph_assigned
@@ -641,7 +661,8 @@ def drift_correct_entropy(
 ) -> float:
     """Calculate the entropy of a histogram of drift-corrected pulse heights."""
     corrected = uncorrected * (1 + indicator_zero_mean * slope)
-    smoothed_counts, bin_edges, _counts = hist_smoothed(corrected, fwhm_in_bin_number_units, bin_edges)
+    step = bin_edges[1] - bin_edges[0]
+    smoothed_counts, bin_edges, _counts = hist_smoothed(corrected, fwhm_in_bin_number_units * step, bin_edges)
     w = smoothed_counts > 0
     return -(np.log(smoothed_counts[w]) * smoothed_counts[w]).sum()
 
@@ -693,6 +714,7 @@ def eval_3peak_assignment_pfit_gain(
         return ph / gain
 
     cba = pfit_gain_3peak.convert().coef
+    cba = np.pad(cba, (0, 3 - len(cba)))
 
     def energy2ph(energy: NDArray) -> NDArray:
         "Invert the gain curve to convert energy to pulse height."
@@ -704,7 +726,7 @@ def eval_3peak_assignment_pfit_gain(
         # we know which root we want
         c, bb, a = cba * energy
         b = bb - 1
-        ph = (-b - np.sqrt(b**2 - 4 * a * c)) / (2 * a)
+        ph = 2 * c / (-b + np.sqrt(b**2 - 4 * a * c))
         return ph
 
     predicted_ph = [energy2ph(_e) for _e in line_energies]
@@ -731,7 +753,7 @@ def eval_3peak_assignment_pfit_gain(
     if any(np.iscomplex(pfit_gain.roots())):
         # well formed calibrations have real roots
         return np.inf, "pfit_gain should not have complex roots"
-    rms_residual_e = mass2.misc.root_mean_squared(residual_e)
+    rms_residual_e = float(mass2.misc.root_mean_squared(residual_e))
     result = BestAssignmentPfitGainResult(
         rms_residual_e,
         ph_assigned=df["possible_ph"].to_numpy(),
@@ -765,28 +787,30 @@ class RoughCalibrationStep(RecipeStep):
 
     def drop_debug(self) -> "RoughCalibrationStep":
         """Return a copy of this step with debug information removed."""
-        return dataclasses.replace(self, pfresult=None, assignment_result=None)
+        return dataclasses.replace(self, pfresult=None)
 
-    def dbg_plot(self, df_after: pl.DataFrame, **kwargs: Any) -> None:
+    def dbg_plot(self, df_after: pl.DataFrame, **kwargs: Any) -> plt.Axes:
         """Create diagnostic plots of the rough calibration step."""
         if self.success:
-            self.dbg_plot_success(df_after, **kwargs)
+            return self.dbg_plot_success(df_after, **kwargs)
         else:
-            self.dbg_plot_failure(df_after, **kwargs)
+            return self.dbg_plot_failure(df_after, **kwargs)
 
-    def dbg_plot_success(self, df: pl.DataFrame, **kwargs: Any) -> None:
+    def dbg_plot_success(self, df: pl.DataFrame, **kwargs: Any) -> plt.Axes:
         """Create diagnostic plots of the rough calibration step, if it succeeded."""
         _, axs = plt.subplots(2, 1, figsize=(11, 6))
         if self.assignment_result:
             self.assignment_result.plot(ax=axs[0])
         if self.pfresult:
             self.pfresult.plot(self.assignment_result, ax=axs[1])
+        return axs
 
-    def dbg_plot_failure(self, df: pl.DataFrame, **kwargs: None) -> None:
+    def dbg_plot_failure(self, df: pl.DataFrame, **kwargs: None) -> plt.Axes:
         """Create diagnostic plots of the rough calibration step, if it failed."""
         _, axs = plt.subplots(2, 1, figsize=(11, 6))
         if self.pfresult:
             self.pfresult.plot(self.assignment_result, ax=axs[1])
+        return axs
 
     def energy2ph(self, energy: ArrayLike) -> NDArray | float:
         """Convert energy to pulse height using the fitted gain curve."""
@@ -803,7 +827,7 @@ class RoughCalibrationStep(RecipeStep):
         calibrated_col: str,
         ph_smoothing_fwhm: float,
         n_extra: int,
-        use_expr: pl.Expr = field(default_factory=alwaysTrue),
+        use_expr: pl.Expr = pl.lit(True),
     ) -> "RoughCalibrationStep":
         """Train a rough calibration step by finding peaks in a smoothed histogram of pulse heights,
         and assigning them to known energies in a way that minimizes the RMS error in a local linearity test."""
@@ -843,11 +867,13 @@ class RoughCalibrationStep(RecipeStep):
         calibrated_col: str,
         ph_smoothing_fwhm: float,
         n_extra: int,
-        use_expr: pl.Expr = field(default_factory=alwaysTrue),
+        use_expr: pl.Expr = pl.lit(True),
     ) -> "RoughCalibrationStep":
         """Train a rough calibration step by finding peaks in a smoothed histogram of pulse heights,
         and assigning them to known energies in a way that minimizes the RMS error in a local linearity test,
         while respecting constraints on which pulse heights can be assigned to which energies."""
+        order = np.argsort([line_names_and_energies([name])[1][0] for name in line_names])
+        line_heights_allowed = [line_heights_allowed[i] for i in order]
         (names, ee) = line_names_and_energies(line_names)
         uncalibrated = ch.good_series(uncalibrated_col, use_expr=use_expr).to_numpy()
         assert len(uncalibrated) > 10, "not enough pulses"
@@ -878,7 +904,7 @@ class RoughCalibrationStep(RecipeStep):
         line_names: list[str | float],
         uncalibrated_col: str = "filtValue",
         calibrated_col: str | None = None,
-        use_expr: pl.Expr = field(default_factory=alwaysTrue),
+        use_expr: pl.Expr = pl.lit(True),
         max_fractional_energy_error_3rd_assignment: float = 0.1,
         min_gain_fraction_at_ph_30k: float = 0.25,
         fwhm_pulse_height_units: float = 75,
@@ -950,3 +976,122 @@ class RoughCalibrationStep(RecipeStep):
             success=success,
         )
         return step
+
+
+@dataclass(frozen=True)
+class StepwiseCalStep(RecipeStep):
+    plan: Sequence[tuple[AnchorLine, float | None, float | None]]
+    fwhm_pulse_height_units: float
+    calibration: mass2.calibration.EnergyCalibration
+    ph2energy: Callable
+    success: bool
+
+    def calc_from_df(self, df: pl.DataFrame, pulseframer: PulseDataFramer | None = None) -> pl.DataFrame:
+        """Apply the stepwise rough calibration to a dataframe."""
+        inputs_np = [df[input].to_numpy() for input in self.inputs]
+        out = self.ph2energy(inputs_np[0])
+        df2 = pl.DataFrame({self.output[0]: out}).with_columns(df)
+        return df2
+
+    def energy2ph(self, energy: ArrayLike) -> NDArray:
+        """Convert energy to pulse height using the stepwise calibration."""
+        return self.calibration.energy2ph(energy)
+
+    @classmethod
+    def learn(
+        cls,
+        ch: Channel,
+        plan: Sequence[tuple[AnchorLine, float | None, float | None]],
+        uncalibrated_col: str,
+        calibrated_col: str | None = None,
+        fwhm_pulse_height_units: float = 75,
+        use_expr: pl.Expr = pl.lit(True),
+    ) -> "StepwiseCalStep":
+        """Learn a calibration from a stepwise heuristic.
+        A sequence of (sets of) lines are named, and identified with the N most intense lines in a given energy range.
+        At each step, "energy range" is based on a calibration that comes from lines found in all previous steps.
+
+        Parameters
+        ----------
+        ch : Channel
+            The channel to be calibrated (we need access to its good expression and the selected column)
+        plan : Sequence[tuple[AnchorLine, float  |  None, float  |  None]]
+            A sequence (list or tuple) of values of the form (`lines`, minE, maxE), where
+            lines is one of:
+                A line name (string), which must be a key to the `mass2.STANDARD_FEATURES` dictionary
+                A line energy (integer or float)
+                A list/tuple of names and/or energies
+            minE is the minimum approximate energy to check for peaks, or None if no minimum is needed
+            maxE is the maximum approximate energy to check for peaks, or None if no maximum is needed
+
+            If the plan contains N>1 line names and/or energies, then they are assumed to be the N most intense
+            lines in the energy range defined by [minE, maxE].
+        uncalibrated_col : str
+            Name of the uncalibrated data to be extracted from `ch.df`
+        calibrated_col : str | None, optional
+            Name of the energy-calibrated data to be added to `ch.df`, by default None.
+            If None, then the calibrated column will be the uncalibrated name, with "energy_" prepended.
+        fwhm_pulse_height_units : float, optional
+            The smearing (initially in pulse height units) to use for peak-finding, by default 75
+        use_expr : pl.Expr, optional
+            A use-data expression, by default pl.lit(True). Often an expression like `pl.col("state_label")="MyCal"`
+            would make sense.
+
+        Returns
+        -------
+        StepwiseCalStep
+            A calibration RecipeStep
+        """
+        if calibrated_col is None:
+            calibrated_col = f"energy_{uncalibrated_col}"
+        uncalibrated = ch.good_series(uncalibrated_col, use_expr=use_expr).to_numpy()
+        cal = learn_stepwise_cal(uncalibrated, plan, fwhm_pulse_height_units)
+        success = True
+        ph2energy = cal.ph2energy
+        return cls(
+            [uncalibrated_col], [calibrated_col], ch.good_expr, use_expr, plan, fwhm_pulse_height_units, cal, ph2energy, success
+        )
+
+
+def learn_stepwise_cal(
+    uncalibrated: NDArray, plan: Sequence[tuple[AnchorLine, float | None, float | None]], fwhm_pulse_height_units: float = 75
+) -> EnergyCalibration:
+    med_uncal = float(np.median(uncalibrated))
+    fwhm_energy_units = fwhm_pulse_height_units
+
+    e = uncalibrated.copy()
+    calmaker = mass2.calibration.EnergyCalibrationMaker.init()
+    cal = mass2.calibration.EnergyCalibration.trivial_calibrator()
+    for iteration, step in enumerate(plan):
+        lines = step[0]
+        if isinstance(lines, (str, float, int, np.integer, np.floating)):
+            lines = [lines]
+        Npk = len(lines)
+        energies: list[float] = []
+        for L in lines:
+            if isinstance(L, str):
+                energies.append(mass2.STANDARD_FEATURES[L])
+            else:
+                assert isinstance(L, (float, int, np.integer, np.floating))
+                energies.append(float(L))
+        if step[1]:
+            e = e[e > step[1]]
+        if step[2]:
+            e = e[e < step[2]]
+        pfresult = peakfind_local_maxima_of_smoothed_hist(e, fwhm_pulse_height_units=fwhm_energy_units)
+
+        esort = np.argsort(energies)
+        ipeaks = pfresult.inds_sorted_by_peak_height()[:Npk]
+        ipeaks.sort()  # Sort by energy, not intensity
+        ipeaks = ipeaks[np.argsort(esort)]  # Now resort to match the order of the energy values
+        linenames = [str(L) for L in lines]
+        peaks = pfresult.bin_centers[ipeaks]
+        if iteration > 0:
+            peaks = cal.energy2ph(peaks)
+        for pk, energy, name in zip(peaks, energies, linenames):
+            calmaker = calmaker.add_cal_point(float(pk), energy, name)
+        cal = calmaker.make_calibration_gain(approximate=False)
+        e = cal(uncalibrated)
+        dedp = float(cal.ph2dedph(med_uncal)[0])
+        fwhm_energy_units = dedp * fwhm_pulse_height_units
+    return cal

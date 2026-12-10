@@ -69,9 +69,9 @@ class LJHFile(PulseDataFramer):
         npresamples = header_dict["Presamples"]
         client = header_dict.get("Software Version", "UNKNOWN")
         subframediv: int | None = None
-        if "Subframe divisions" in header_dict:
+        if header_dict["Subframe divisions"] > 0:
             subframediv = header_dict["Subframe divisions"]
-        elif "Number of rows" in header_dict:
+        elif header_dict["Number of rows"] > 0:
             subframediv = header_dict["Number of rows"]
 
         ljh_version = Version(header_dict["Save File Format Version"])
@@ -188,6 +188,11 @@ class LJHFile(PulseDataFramer):
         """The size in bytes of each binary pulse record (including the timestamps)"""
         return self.dtype.itemsize
 
+    def recreate_for_worker(self) -> "LJHFile":
+        """Return a live instance suitable for use in a spawned worker process."""
+        # File-backed PulseDataFramers that use memory-mapped files must re-open the file in the worker process.
+        return self.reopen_binary()
+
     def reopen_binary(self, max_pulses: int | None = None) -> "LJHFile":
         """Reopen the underlying binary section of the LJH file, in case its size has changed,
         without re-reading the LJH header section.
@@ -288,19 +293,19 @@ class LJHFile(PulseDataFramer):
     def load_raw_chunk(self, start: int, stop: int, step: int = 1, extra_fields: Iterable[str] = []) -> pl.DataFrame:
         stop = min(stop, self.npulses)
         s = slice(start, stop, step)
-        return self._load_raw(s)
+        return self._load_raw(s, extra_fields)
 
     def load_raw_pulse(self, id: int, extra_fields: Iterable[str] = []) -> pl.DataFrame:
-        return self._load_raw([id])
+        return self._load_raw([id], extra_fields)
 
     def load_raw_pulses(self, ids: Iterable[int], extra_fields: Iterable[str] = []) -> pl.DataFrame:
-        return self._load_raw(list(ids))
+        return self._load_raw(list(ids), extra_fields)
 
-    def _load_raw(self, selection: slice | int | list[int]) -> pl.DataFrame:
+    def _load_raw(self, selection: slice | int | list[int], extra_fields: Iterable[str] = []) -> pl.DataFrame:
         data = {"pulse": self._mmap["pulse"][selection]}
         schema = pl.Schema({"pulse": pl.Array(pl.UInt16, self.nsamples)})
         df = pl.DataFrame(data, schema=schema)
-        return df
+        return df.with_columns(pl.Series(field, self._mmap[field][selection]) for field in extra_fields)
 
     def to_polars(
         self,
@@ -369,7 +374,7 @@ class LJHFile(PulseDataFramer):
         npulses : int
             Number of pulse records to write
         """
-        npulses = max(npulses, self.npulses)
+        npulses = min(npulses, self.npulses)
         with open(filename, "wb") as f:
             f.write(self.header_string.encode("utf-8"))
             f.write(self._mmap[:npulses].tobytes())
@@ -387,6 +392,20 @@ class LJHFile(PulseDataFramer):
             Whether every record is strictly continuous with the ones before and after
         """
         return False
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Define what gets pickled (ignore the live mmap in self.pulseframer)."""
+        state = self.__dict__.copy()
+        state.pop("_mmap", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Define what gets unpickled (you have to re-open the file, or attempt to)."""
+        # Because it is frozen, you must use object.__setattr__ to restore the file handlers
+        for key, value in state.items():
+            object.__setattr__(self, key, value)
+        mmap = np.memmap(self.filename, self.dtype, mode="r", offset=self.header_size, shape=(self.npulses,))
+        object.__setattr__(self, "_mmap", mmap)
 
 
 class LJHFile_2_2(LJHFile):
@@ -456,7 +475,7 @@ class LJHFile_2_2(LJHFile):
             return False
         expected_subframe_diff = self.nsamples * self.subframediv
         subframe = self._mmap["subframecount"]
-        return np.max(np.diff(subframe)) <= expected_subframe_diff
+        return bool(np.all(np.diff(subframe.astype(np.int64)) == expected_subframe_diff))
 
 
 class LJHFile_2_1(LJHFile):
@@ -494,7 +513,7 @@ class LJHFile_2_1(LJHFile):
         mmap = self._mmap["internal_us"]
         while first < self.npulses:
             last = min(first + MAXSEGMENT, self.npulses)
-            usec[first:last] += mmap[first:last] * 4
+            usec[first:last] += mmap[first:last].astype(np.int64) * 4
             first = last
 
         return usec
@@ -556,14 +575,3 @@ class LJHFile_2_0(LJHFile):
             first_pulse, keep_posix_usec, force_continuous=force_continuous, keep_raw_pulses=keep_raw_pulses
         )
         return df.select(pl.exclude("subframecount")), df_header
-
-    def __getstate__(self) -> dict[str, Any]:
-        """Define what gets pickled (ignore the live mmap in self.pulseframer)."""
-        state = self.__dict__.copy()
-        state.pop("_mmap", None)
-        return state
-
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        """Define what gets unpickled (you have to re-open the file, or attempt to)."""
-        # Because it is frozen, you must use object.__setattr__ to restore the file handlers
-        pass

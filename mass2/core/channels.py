@@ -4,30 +4,76 @@ Data structures and methods for handling a group of microcalorimeter channels.
 
 from dataclasses import dataclass, field
 import dataclasses
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence, Iterator
 from numpy.typing import ArrayLike
 from typing import Any
 import polars as pl
 import pylab as plt
-import matplotlib
+import matplotlib.colors as mplcolors
 import numpy as np
 import joblib
 import traceback
 import lmfit
 import dill
+import hashlib
 import io
 import os
 import pathlib
+import platform
+import warnings
 from pathlib import Path
 from zipfile import ZipFile
+from concurrent.futures import Future, ProcessPoolExecutor, as_completed
+from rich.progress import Progress, TaskID
 
 import mass2
 from .channel import Channel, ChannelHeader, BadChannel, ExtTriggerControl
 from ..calibration.fluorescence_lines import SpectralLine
 from ..calibration.line_models import GenericLineModel, LineModelResult
 from .recipe import Recipe
-from .misc import plot_zoomable
+from .misc import plot_zoomable, PulseDataFramer
+from .noise_algorithms import NoiseModel, load_cached_noise_analysis
+from .noise_channel import compute_and_cache_noise_analysis
 from . import ljhutil
+
+
+class VersionMismatchError(RuntimeError):
+    """Raised when a saved analysis can't be unpickled and was saved with other package versions than those running now."""
+
+
+def package_versions() -> dict[str, str]:
+    """Return the versions of the packages that a pickled analysis depends on."""
+    return {
+        "mass2": mass2.__version__,
+        "polars": pl.__version__,
+        "dill": dill.__version__,
+        "numpy": np.__version__,
+        "python": platform.python_version(),
+    }
+
+
+def _release(version: str) -> str:
+    """Return `version` without its development and local parts, e.g. "2.1.4" for "2.1.4.dev3+g9553bedc"."""
+    return version.partition("+")[0].partition(".dev")[0]
+
+
+def _unpickle_analysis(pickled: bytes, saved_versions: dict[str, str], path: Path) -> "Channels":
+    """Unpickle a saved `Channels`; if that fails and the package versions differ, say so."""
+    try:
+        return dill.loads(pickled)
+    except Exception as error:
+        now = package_versions()
+        differ = [name for name in now if _release(saved_versions[name]) != _release(now[name])]
+        if not differ:
+            raise
+        saved = ", ".join(f"{name} {saved_versions[name]}" for name in differ)
+        current = ", ".join(f"{name} {now[name]}" for name in differ)
+        raise VersionMismatchError(
+            f"Could not unpickle the analysis in {path}: it was saved with {saved}; this is {current}. "
+            "Pickled objects, in particular polars expressions (such as `good_expr`), often load only with the versions "
+            "that wrote them: install the saved versions to load it. The data frames are the parquet files in the zip "
+            f"file, readable with `polars.read_parquet`. Original error: {type(error).__name__}: {error}"
+        ) from error
 
 
 @dataclass(frozen=True)  # noqa: PLR0904
@@ -42,7 +88,7 @@ class Channels:
     def ch0(self) -> Channel:
         """Return a representative Channel object for convenient exploration (the one with the lowest channel number)."""
         assert len(self.channels) > 0, "channels must be non-empty"
-        return next(iter(self.channels.values()))
+        return self.channels[min(self.channels)]
 
     def with_more_channels(self, more: "Channels") -> "Channels":
         """Return a Channels object with additional Channels in it.
@@ -58,9 +104,9 @@ class Channels:
         Channels
             The replacement
         """
-        channels = self.channels.copy()
+        channels = {k: v for k, v in self.channels.items() if k not in more.bad_channels}
         channels.update(more.channels)
-        bad = self.bad_channels.copy()
+        bad = {k: v for k, v in self.bad_channels.items() if k not in more.channels}
         bad.update(more.bad_channels)
         descr = self.description + more.description + "\nWarning! created by with_more_channels()"
         return dataclasses.replace(self, channels=channels, bad_channels=bad, description=descr)
@@ -73,7 +119,7 @@ class Channels:
         # the more common call should be to wrap this in a convenient plotter
         dfs = []
         for ch_num, channel in self.channels.items():
-            df = channel.df.select(pl.exclude(exclude)).filter(channel.good_expr)
+            df = channel.df.filter(channel.good_expr).select(pl.exclude(exclude))
             # key_series = pl.Series("key", dtype=pl.Int64).extend_constant(key, len(df))
             assert ch_num == channel.header.ch_num
             ch_series = pl.Series("ch_num", dtype=pl.Int64).extend_constant(channel.header.ch_num, len(df))
@@ -98,12 +144,7 @@ class Channels:
         _bin_edges = np.arange(pe - dlo, pe + dhi, binsize)
         df_small = self.dfg().lazy().filter(use_expr).select(col).collect()
         bin_centers, counts = mass2.misc.hist_of_series(df_small[col], _bin_edges)
-        params = model.guess(counts, bin_centers=bin_centers, dph_de=1)
-        params["dph_de"].set(1.0, vary=False)
-        print(f"before update {params=}")
-        params = params.update(params_update)
-        print(f"after update {params=}")
-        result = model.fit(counts, params, bin_centers=bin_centers, minimum_bins_per_fwhm=3)
+        result = mass2.calibration.algorithms.fit_line_counts(model, bin_centers, counts, params_update)
         result.set_label_hints(
             binsize=bin_centers[1] - bin_centers[0],
             ds_shortname=f"{len(self.channels)} channels, {self.description}",
@@ -123,7 +164,7 @@ class Channels:
     def plot_hists(
         self,
         col: str,
-        bin_edges: ArrayLike,
+        bin_edges: Sequence[float],
         group_by_col: bool,
         axis: plt.Axes | None = None,
         use_expr: pl.Expr | None = None,
@@ -186,7 +227,7 @@ class Channels:
         self,
         limit: int | None = 20,
         channels: list[int] | None = None,
-        colormap: matplotlib.colors.Colormap = plt.cm.viridis,
+        colormap: mplcolors.Colormap = plt.cm.viridis,
         axis: plt.Axes | None = None,
     ) -> None:
         """Plot the optimal filters for the channels in this Channels object.
@@ -197,7 +238,7 @@ class Channels:
             Plot at most this many filters if not None, by default 20
         channels : list[int] | None, optional
             Plot only channels with numbers in this list if not None, by default None
-        colormap : matplotlib.colors.Colormap, optional
+        colormap : mplcolors.Colormap, optional
             The color scale to use, by default plt.cm.viridis
         axis : plt.Axes | None, optional
             A `plt.Axes` to plot on, or if None a new one, by default None
@@ -210,21 +251,20 @@ class Channels:
         n_expected = len(plot_these_chan)
         for i, ch_num in enumerate(plot_these_chan):
             ch = self.channels[ch_num]
-            # The next line _assumes_ a 5-lag filter. Fix as needed.
-            x = np.arange(ch.header.n_samples - 4) - ch.header.n_presamples + 2
             y = ch.last_filter
             if y is not None:
-                plt.plot(x, y, color=colormap(i / n_expected), label=f"Chan {ch_num}")
-        plt.legend()
-        plt.xlabel("Samples after trigger")
-        plt.title("Optimal filters")
+                x = np.arange(len(y)) - ch.header.n_presamples + (ch.header.n_samples - len(y)) // 2
+                axis.plot(x, y, color=colormap(i / n_expected), label=f"Chan {ch_num}")
+        axis.legend()
+        axis.set_xlabel("Samples after trigger")
+        axis.set_title("Optimal filters")
         plot_zoomable()
 
     def plot_avg_pulses(
         self,
         limit: int | None = 20,
         channels: list[int] | None = None,
-        colormap: matplotlib.colors.Colormap = plt.cm.viridis,
+        colormap: mplcolors.Colormap = plt.cm.viridis,
         axis: plt.Axes | None = None,
     ) -> None:
         """Plot the average pulses (the signal model) for the channels in this Channels object.
@@ -235,7 +275,7 @@ class Channels:
             Plot at most this many filters if not None, by default 20
         channels : list[int] | None, optional
             Plot only channels with numbers in this list if not None, by default None
-        colormap : matplotlib.colors.Colormap, optional
+        colormap : mplcolors.Colormap, optional
             The color scale to use, by default plt.cm.viridis
         axis : plt.Axes | None, optional
             A `plt.Axes` to plot on, or if None a new one, by default None
@@ -262,17 +302,17 @@ class Channels:
             x = np.arange(ch.header.n_samples) - ch.header.n_presamples
             y = ch.last_avg_pulse
             if y is not None:
-                plt.plot(x, y, color=colormap(i / n_expected), label=f"Chan {ch_num}")
-        plt.legend()
-        plt.xlabel("Samples after trigger")
-        plt.title("Average pulses")
+                axis.plot(x, y, color=colormap(i / n_expected), label=f"Chan {ch_num}")
+        axis.legend()
+        axis.set_xlabel("Samples after trigger")
+        axis.set_title("Average pulses")
         plot_zoomable()
 
     def plot_noise_spectrum(
         self,
         limit: int | None = 20,
         channels: list[int] | None = None,
-        colormap: matplotlib.colors.Colormap = plt.cm.viridis,
+        colormap: mplcolors.Colormap = plt.cm.viridis,
         axis: plt.Axes | None = None,
     ) -> None:
         """Plot the noise power spectrum for the channels in this Channels object.
@@ -283,7 +323,7 @@ class Channels:
             Plot at most this many filters if not None, by default 20
         channels : list[int] | None, optional
             Plot only channels with numbers in this list if not None, by default None
-        colormap : matplotlib.colors.Colormap, optional
+        colormap : mplcolors.Colormap, optional
             The color scale to use, by default plt.cm.viridis
         axis : plt.Axes | None, optional
             A `plt.Axes` to plot on, or if None a new one, by default None
@@ -296,21 +336,21 @@ class Channels:
         n_expected = len(plot_these_chan)
         for i, ch_num in enumerate(plot_these_chan):
             ch = self.channels[ch_num]
-            freqpsd = ch.last_noise_psd
+            freqpsd = ch.last_noise_psd(model=False)
             if freqpsd is not None:
                 freq, psd = freqpsd
-                plt.plot(freq, psd, color=colormap(i / n_expected), label=f"Chan {ch_num}")
-        plt.legend()
-        plt.loglog()
-        plt.xlabel("Frequency (Hz)")
-        plt.title("Noise power spectral density")
+                axis.plot(freq, psd, color=colormap(i / n_expected), label=f"Chan {ch_num}")
+        axis.legend()
+        axis.loglog()
+        axis.set_xlabel("Frequency (Hz)")
+        axis.set_title("Noise power spectral density")
         plot_zoomable()
 
     def plot_noise_autocorr(
         self,
         limit: int | None = 20,
         channels: list[int] | None = None,
-        colormap: matplotlib.colors.Colormap = plt.cm.viridis,
+        colormap: mplcolors.Colormap = plt.cm.viridis,
         axis: plt.Axes | None = None,
     ) -> None:
         """Plot the noise power autocorrelation for the channels in this Channels object.
@@ -321,7 +361,7 @@ class Channels:
             Plot at most this many filters if not None, by default 20
         channels : list[int] | None, optional
             Plot only channels with numbers in this list if not None, by default None
-        colormap : matplotlib.colors.Colormap, optional
+        colormap : mplcolors.Colormap, optional
             The color scale to use, by default plt.cm.viridis
         axis : plt.Axes | None, optional
             A `plt.Axes` to plot on, or if None a new one, by default None
@@ -337,35 +377,31 @@ class Channels:
             ac = ch.last_noise_autocorrelation
             if ac is not None:
                 color = colormap(i / n_expected)
-                plt.plot(ac, color=color, label=f"Chan {ch_num}")
-                plt.plot(0, ac[0], "o", color=color)
-        plt.legend()
-        plt.xlabel("Lags")
-        plt.title("Noise autocorrelation")
+                axis.plot(ac, color=color, label=f"Chan {ch_num}")
+                axis.plot(0, ac[0], "o", color=color)
+        axis.legend()
+        axis.set_xlabel("Lags")
+        axis.set_title("Noise autocorrelation")
         plot_zoomable()
 
-    def map(self, f: Callable, allow_throw: bool = False) -> "Channels":
-        """Map function `f` over all channels, returning a new Channels object containing the new Channel objects."""
-        new_channels = {}
-        new_bad_channels = {}
-        for key, channel in self.channels.items():
-            try:
-                new_channels[key] = f(channel)
-            except KeyboardInterrupt as kint:
-                raise kint
-            except Exception as ex:
-                error_type: type = type(ex)
-                error_message: str = str(ex)
-                backtrace: str = traceback.format_exc()
-                if allow_throw:
-                    raise
-                print(f"{key=} {channel=} failed the step {f}")
-                print(f"{error_type=}")
-                print(f"{error_message=}")
-                new_bad_channels[key] = channel.as_bad(error_type, error_message, backtrace)
-        new_bad_channels = mass2.misc.merge_dicts_ordered_by_keys(self.bad_channels, new_bad_channels)
-
-        return Channels(new_channels, self.description, bad_channels=new_bad_channels)
+    def map(
+        self,
+        f: Callable[[Channel], Channel],
+        allow_throw: bool = False,
+        *,
+        use_multiprocessing: bool = False,
+        max_workers: int | None = None,
+        description: str = "Analyzing channels",
+    ) -> "Channels":
+        """Map function `f` over all channels, returning a new Channels object."""
+        return map_channels(
+            self,
+            f,
+            allow_throw=allow_throw,
+            use_multiprocessing=use_multiprocessing,
+            max_workers=max_workers,
+            description=description,
+        )
 
     def set_bad(self, ch_num: int, msg: str, require_ch_num_exists: bool = True) -> "Channels":
         """Return a copy of this Channels object with the given channel number marked as bad."""
@@ -378,6 +414,7 @@ class Channels:
                 new_bad_channels[key] = channel.as_bad(None, msg, None)
             else:
                 new_channels[key] = channel
+        new_bad_channels = mass2.misc.merge_dicts_ordered_by_keys(self.bad_channels, new_bad_channels)
         return Channels(new_channels, self.description, bad_channels=new_bad_channels)
 
     def linefit_joblib(self, line: str, col: str, prefer: str = "threads", n_jobs: int = 4) -> LineModelResult:
@@ -401,52 +438,24 @@ class Channels:
         return id(self) == id(other)
 
     @classmethod
-    def from_ljh_path_pairs(cls, pulse_noise_pairs: Iterable[tuple[str, str]], description: str) -> "Channels":
-        """
-        Create a :class:`Channels` instance from pairs of LJH files.
-
-        Args:
-            pulse_noise_pairs (List[Tuple[str, str]]):
-                A list of `(pulse_path, noise_path)` tuples, where each entry contains
-                the file path to a pulse LJH file and its corresponding noise LJH file.
-            description (str):
-                A human-readable description for the resulting Channels object.
-
-        Returns:
-            Channels:
-                A Channels object with one :class:`Channel` per `(pulse_path, noise_path)` pair.
-
-        Raises:
-            AssertionError:
-                If two input files correspond to the same channel number.
-
-        Notes:
-            Each channel is created via :meth:`Channel.from_ljh`.
-            The channel number is taken from the LJH file header and used as the key
-            in the returned Channels mapping.
-
-        Examples:
-            >>> pairs = [
-            ...     ("datadir/run0000_ch0000.ljh", "datadir/run0001_ch0000.ljh"),
-            ...     ("datadir/run0000_ch0001.ljh", "datadir/run0001_ch0001.ljh"),
-            ... ]
-            >>> channels = Channels.from_ljh_path_pairs(pairs, description="Test run")
-            >>> list(channels.keys())
-            [0, 1]
-        """
+    def from_off_paths(cls, off_paths: Iterable[str | Path], description: str) -> "Channels":
+        """Create an instance from a sequence of OFF-file paths"""
         channels: dict[int, Channel] = {}
-        for pulse_path, noise_path in pulse_noise_pairs:
-            channel = Channel.from_ljh(pulse_path, noise_path)
-            assert channel.header.ch_num not in channels.keys()
-            channels[channel.header.ch_num] = channel
+        for path in off_paths:
+            ch = Channel.from_off(mass2.core.OffFile(str(path)))
+            if ch.header.ch_num in channels:
+                raise ValueError(f"more than one OFF file has channel number {ch.header.ch_num} (latest: {path})")
+            channels[ch.header.ch_num] = ch
         return cls(channels, description)
 
     @classmethod
-    def from_off_paths(cls, off_paths: Iterable[str | Path], description: str) -> "Channels":
-        """Create an instance from a sequence of OFF-file paths"""
-        channels = {}
-        for path in off_paths:
-            ch = Channel.from_off(mass2.core.OffFile(str(path)))
+    def from_ljh_paths(cls, ljh_paths: Iterable[str | Path], description: str) -> "Channels":
+        """Create an instance from a sequence of LJH-file paths."""
+        channels: dict[int, Channel] = {}
+        for path in ljh_paths:
+            ch = Channel.from_ljh(path)
+            if ch.header.ch_num in channels:
+                raise ValueError(f"more than one LJH file has channel number {ch.header.ch_num} (latest: {path})")
             channels[ch.header.ch_num] = ch
         return cls(channels, description)
 
@@ -454,33 +463,50 @@ class Channels:
     def from_ljh_folder(
         cls,
         pulse_folder: str | Path,
-        noise_folder: str | Path | None = None,
         limit: int | None = None,
         exclude_ch_nums: list[int] | None = None,
         include_ch_nums: list[int] | None = None,
     ) -> "Channels":
-        """Create an instance from a directory of LJH files."""
-        assert os.path.isdir(pulse_folder), f"{pulse_folder=} {noise_folder=}"
+        """Create a `Channels` instance from a directory of pulse LJH files.
+        (Noise is added later, optionally, using method `add_noise_analysis`)
+
+        Discovers pulse LJH files in `pulse_folder` (optionally filtered by channel number or
+        truncated to at most `limit`).
+
+        Parameters
+        ----------
+        pulse_folder : str | Path
+            Path to an existing directory containing pulse LJH files.
+        limit : int | None, optional
+            Maximum number of pulse/noise pairs to include, or `None` for no limit, by default None
+        exclude_ch_nums : list[int] | None, optional
+            Channel numbers to exclude when discovering files; defaults to an empty list when
+            `None`, by default None
+        include_ch_nums : list[int] | None, optional
+            If provided, restrict discovery to these channel numbers, by default None
+
+        Returns
+        -------
+        Channels
+            Constructed `Channels` collection built from the matched file pairs.
+
+        Raises
+        ------
+        AssertionError
+            If `pulse_folder` does not exist as a directory.
+        """
+        assert os.path.isdir(pulse_folder), f"{pulse_folder=}"
         pulse_folder = str(pulse_folder)
         if exclude_ch_nums is None:
             exclude_ch_nums = []
-        if noise_folder is None:
-            paths = ljhutil.find_ljh_files(pulse_folder, exclude_ch_nums=exclude_ch_nums, include_ch_nums=include_ch_nums)
-            if limit is not None:
-                paths = paths[:limit]
-            pairs = [(path, "") for path in paths]
-        else:
-            assert os.path.isdir(noise_folder), f"{pulse_folder=} {noise_folder=}"
-            noise_folder = str(noise_folder)
-            pairs = ljhutil.match_files_by_channel(
-                pulse_folder, noise_folder, limit=limit, exclude_ch_nums=exclude_ch_nums, include_ch_nums=include_ch_nums
-            )
-        description = f"from_ljh_folder {pulse_folder=} {noise_folder=}"
+
+        paths = ljhutil.find_ljh_files(pulse_folder, exclude_ch_nums=exclude_ch_nums, include_ch_nums=include_ch_nums)
+        if limit is not None:
+            paths = paths[:limit]
+        description = f"from_ljh_folder {pulse_folder=}"
         print(f"{description}")
-        print(f"   from_ljh_folder has {len(pairs)} pairs")
-        data = cls.from_ljh_path_pairs(pairs, description)
-        print(f"   and the Channels obj has {len(data.channels)} pairs")
-        return data
+        print(f"   from_ljh_folder has {len(paths)} LJH paths")
+        return cls.from_ljh_paths(paths, description)
 
     def get_an_ljh_path(self) -> Path:
         """Return the path to a representative one of the LJH files used to create this Channels object."""
@@ -490,10 +516,91 @@ class Channels:
         """Return a path in an output folder named like the run number, sibling to the LJH folder."""
         ljh_path = self.get_an_ljh_path()
         base_name, _ = ljh_path.name.split("_chan")
-        date, run_num = base_name.split("_run")  # timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        _date, run_num = base_name.split("_run")  # timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         output_dir = ljh_path.parent.parent / f"{run_num}mass2_output"
         output_dir.mkdir(parents=True, exist_ok=True)
         return output_dir / filename
+
+    def add_noise_analysis(
+        self,
+        noise_folder: str | Path | None = None,
+        cache_path: str | Path | None = None,
+        pulse_length: int | None = None,
+        project_offset: bool = True,
+        model_type: str = "ar",
+        max_order: int = 256,
+        noise_raw_prefix: str = "",
+        noise_raw_suffix: str = "ljh",
+    ) -> "Channels":
+        """Return a copy of `self` with a `NoiseModel` attached to each channel.
+
+        Looks up cached `NoiseModel` models in `noise_analysis.parquet` first using
+        lightweight column reads and Polars metadata filtering so cached channels need no
+        raw noise file on disk. Any cache misses are collected first, fitted from
+        `noise_folder`, and appended to the Parquet cache in a single batch write.
+
+        Parameters
+        ----------
+        noise_folder : str | Path | None, optional
+            Directory containing channel-paired noise LJH files used to fit cache misses.
+            Not required if all channels already hit the cache, by default None
+        cache_path : str | Path | None, optional
+            Path to `noise_analysis.parquet`; defaults to `<noise_folder>/noise_analysis.parquet`
+            when `noise_folder` is given, by default None
+        pulse_length : int | None, optional
+            Target pulse length `p` for models; defaults to each channel's `n_samples` when
+            `None`, by default None
+        project_offset : bool, optional
+            Whether `NoiseModel` projects out constant DC offsets, by default True
+        model_type : str, optional
+            What model type to use. Can be {"ar", "toeplitz"}, by default "ar"
+        max_order : int, optional
+            Maximum Burg AR model order when fitting uncached channels, by default 256
+
+        Returns
+        -------
+        Channels
+            New `Channels` instance with updated `NoiseModel` on each channel.
+        """
+        pulse_length = self.ch0.n_samples
+        resolved_cache = (
+            Path(cache_path)
+            if cache_path is not None
+            else (Path(noise_folder) / "noise_analysis.parquet" if noise_folder is not None else None)
+        )
+
+        # Lightweight scan + Polars metadata expansion to find matching cached row indices
+        models_by_ch: dict[int, NoiseModel | None] = {}
+        if resolved_cache is not None and resolved_cache.exists():
+            models_by_ch = load_cached_noise_analysis(
+                resolved_cache, self.channels.keys(), pulse_length, project_offset=project_offset, model_type=model_type
+            )
+
+        # Identify all cache misses before fitting any
+        missing_ch_nums = [ch_num for ch_num in self.channels if ch_num not in models_by_ch]
+
+        # Fit all misses and append once to Parquet
+        if missing_ch_nums:
+            assert noise_folder is not None
+            assert pulse_length is not None
+            new_models = compute_and_cache_noise_analysis(
+                resolved_cache,
+                noise_folder,
+                missing_ch_nums,
+                pulse_length=pulse_length,
+                model_type=model_type,
+                max_order=max_order,
+                noise_raw_prefix=noise_raw_prefix,
+                noise_raw_suffix=noise_raw_suffix,
+            )
+            models_by_ch.update(new_models)
+
+        # Return a new Channels instance with each Channel's noise model updated
+        new_channels = {
+            ch_num: dataclasses.replace(ch, noise=models_by_ch[ch_num])  # or ch.with_noise_model(...)
+            for ch_num, ch in self.channels.items()
+        }
+        return dataclasses.replace(self, channels=new_channels)
 
     def get_experiment_state_df(self, experiment_state_path: str | Path | None = None) -> pl.DataFrame:
         """Return a DataFrame containing experiment state information.
@@ -537,9 +644,9 @@ class Channels:
         ch2s = {}
         for ch_num, ch in self.channels.items():
             ch2s[ch_num] = ch.with_experiment_state_df(df_es)
-        return Channels(ch2s, self.description)
+        return dataclasses.replace(self, channels=ch2s)
 
-    def with_experiment_state_by_path(self, experiment_state_path: str | None = None) -> "Channels":
+    def with_experiment_state_by_path(self, experiment_state_path: str | Path | None = None) -> "Channels":
         """Return a copy of this Channels object with experiment state information added to each Channel.
 
         Parameters
@@ -557,7 +664,7 @@ class Channels:
 
     def with_external_trigger_by_path(
         self,
-        path: str | None,
+        path: str | Path | None,
         output_control: ExtTriggerControl = ExtTriggerControl(),
     ) -> "Channels":
         """Return a copy of this Channels object with external trigger information added, loaded
@@ -620,7 +727,7 @@ class Channels:
         return self.map(load_recipes)
 
     def save_recipes(
-        self, filename: str, required_fields: str | Iterable[str] | None = None, drop_debug: bool = True
+        self, filename: str | Path, required_fields: str | Iterable[str] | None = None, drop_debug: bool = True
     ) -> dict[int, Recipe]:
         """Pickle a dictionary (one entry per channel) of Recipe objects.
 
@@ -630,7 +737,7 @@ class Channels:
 
         Parameters
         ----------
-        filename : str
+        filename : str | Path
             Filename to store recipe in, typically of the form "*.pkl"
         required_fields : str | Iterable[str] | None
             The field (str) or fields (Iterable[str]) that the recipe should be able to generate from a raw LJH file.
@@ -648,13 +755,30 @@ class Channels:
         steps = {}
         for channum, ch in self.channels.items():
             steps[channum] = ch.steps.trim_dead_ends(required_fields=required_fields, drop_debug=drop_debug)
-        mass2.misc.pickle_object(steps, filename)
+        mass2.safe_dill.dump_signed(steps, filename=filename)
         return steps
 
-    def load_recipes(self, filename: str) -> "Channels":
-        """Return a copy of this Channels object with Recipe objects loaded from the given pickle file
-        and applied to each Channel."""
-        steps = mass2.misc.unpickle_object(filename)
+    def load_recipes(self, filename: str | Path, allow_untrusted: bool = False) -> "Channels":
+        """Return a copy of this Channels object with analysis recipes loaded from the indicated file
+        and applied to each Channel.
+
+        Parameters
+        ----------
+        filename : str | Path
+            The pickle file containing a dictionary of `RecipeSteps` objects.
+        allow_untrusted : bool, optional
+            Whether to use a pickle file that can't be validated, by default False.
+            Allowing recipe files without this integrity check will make you vulnerable to malicious recipe files that
+            execute arbitrary python code, if deliberately packed into a dictionary of `RecipeSteps` objects.
+            If True, allow a pickle file that lacks the crytographic hash header produced by `mass2.safe_dill.dump_signed()`
+            or a pickle file whose hash doesn't match any key known by the user.
+
+        Returns
+        -------
+        Channels
+            `self`, with each `Channel` updated by running the stored recipes.
+        """
+        steps = mass2.safe_dill.load_signed(filename, allow_untrusted=allow_untrusted)
         return self.with_steps_dict(steps)
 
     def parent_folder_path(self) -> pathlib.Path:
@@ -674,15 +798,17 @@ class Channels:
         for ch_num in ch_nums:
             ch = self.channels[ch_num]
             other_ch = other_data.channels[ch_num]
+            assert other_ch.frametime_s == ch.frametime_s
+            assert other_ch.n_presamples == ch.n_presamples
+            assert other_ch.n_samples == ch.n_samples
             combined_df = mass2.core.misc.concat_dfs_with_concat_state(ch.df, other_ch.df)
             combined_pulseframer = mass2.core.misc.concat_pulseframers([ch.pulseframer, other_ch.pulseframer])
             sources = ch.header.leaf_data_sources() + other_ch.header.leaf_data_sources()
             header = dataclasses.replace(ch.header, data_source=None, pulse_data_sources=sources)
-            new_ch = dataclasses.replace(
-                ch, header=header, df=combined_df, npulses=len(combined_df), pulseframer=combined_pulseframer
-            )
+            new_ch = dataclasses.replace(ch, header=header, df=combined_df, npulses=len(combined_df), pulseframer=combined_pulseframer)
             new_channels[ch_num] = new_ch
-        return mass2.Channels(new_channels, self.description + other_data.description)
+        bad = mass2.misc.merge_dicts_ordered_by_keys(self.bad_channels, other_data.bad_channels)
+        return mass2.Channels(new_channels, self.description + other_data.description, bad_channels=bad)
 
     @classmethod
     def from_oneChannel(cls, ch: Channel) -> "Channels":
@@ -710,9 +836,14 @@ class Channels:
         base = next(iter(constituents.values()))
         chdict: dict[int, mass2.Channel] = {}
         for chnum in base.channels.keys():
+            if not all(chnum in v.channels for v in constituents.values()):
+                continue
             d = {k: v.channels[chnum] for (k, v) in constituents.items()}
             chdict[chnum] = mass2.Channel.combine_channels(sourcename=sourcename, constituents=d)
-        return Channels(chdict, base.description)
+        bad: dict[int, BadChannel] = {}
+        for v in constituents.values():
+            bad = mass2.misc.merge_dicts_ordered_by_keys(bad, v.bad_channels)
+        return Channels(chdict, base.description, bad_channels=bad)
 
     @classmethod
     def from_df(
@@ -729,6 +860,12 @@ class Channels:
         dfs: dict[int, pl.DataFrame] = {keys[0]: df for (keys, df) in keys_df.items()}
         channels: dict[int, Channel] = {}
         for ch_num, df in dfs.items():
+            header_df = pl.DataFrame({
+                "Channel": [ch_num],
+                "Timebase": [frametime_s],
+                "Presamples": [n_presamples],
+                "Total Samples": [n_samples],
+            })
             channels[ch_num] = Channel(
                 df,
                 header=ChannelHeader(
@@ -738,7 +875,7 @@ class Channels:
                     frametime_s=frametime_s,
                     n_presamples=n_presamples,
                     n_samples=n_samples,
-                    df=df,
+                    df=header_df,
                 ),
                 npulses=len(df),
             )
@@ -751,10 +888,10 @@ class Channels:
 
         Parameters
         ----------
-        path : Path | str
+        zip_path : Path | str
             Directory to save work in. If it doesn't exist, its parent should.
         overwrite : bool, optional
-            If `path` exists, whether to overwrite it, by default False
+            If `zip_path` exists, whether to overwrite it, by default False
         trim_debug : bool, optional
             Whether to make save file smaller (potentially) at the cost of breaking some debugging plots, by default False
         trim_timestamp_and_subframecount: bool, optional
@@ -762,11 +899,30 @@ class Channels:
             not available, eg when loading on another computer.
         """
         zip_path = pathlib.Path(zip_path)
-        if zip_path.suffix != ".zip":
-            zip_path = zip_path.with_suffix(".zip")
+        if zip_path.suffix.lower() != ".zip":
+            zip_path = zip_path.with_name(zip_path.name + ".zip")
 
         if os.path.exists(zip_path) and not overwrite:
             raise ValueError(f"File exists; use `save_analysis(...overwrite=True)` to overwrite the existing {zip_path=}")
+
+        def raw_location(framer: mass2.core.misc.PulseDataFramer, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
+            """Return the leaf source index and the row within that source for each of `rows`, and the number of leaves."""
+            if isinstance(framer, mass2.core.misc.ReindexedPulseDataFramer):
+                return raw_location(framer.base, framer.indices[rows])
+            if isinstance(framer, mass2.core.misc.ConcatPulseDataFramer):
+                offsets = framer._offsets
+                part = np.searchsorted(offsets, rows, side="right") - 1
+                source = np.zeros_like(rows)
+                raw = np.zeros_like(rows)
+                nleaves = 0
+                for i, p in enumerate(framer.parts):
+                    mask = part == i
+                    s, r, n = raw_location(p, rows[mask] - offsets[i])
+                    source[mask] = s + nleaves
+                    raw[mask] = r
+                    nleaves += n
+                return source, raw, nleaves
+            return np.zeros_like(rows), rows, 1
 
         def store_dataframe_to_parquet_and_return_pickleable_channel(ch: Channel, zf: ZipFile, parquet_path: str) -> Channel:
             """Store the `ch.df` to a parquet file of the given name in the ZipFile (open for writing).
@@ -791,16 +947,25 @@ class Channels:
                 df = ch.df.drop("pulse", "timestamp", "subframecount", strict=False)
             else:
                 df = ch.df.drop("pulse", strict=False)
+            if ch.pulseframer is not None and ch.pulseframer.npulses != len(df):
+                warnings.warn(f"channel {ch.header.ch_num}: rows and raw records differ; no raw-data mapping saved", stacklevel=2)
+                df = df.drop("_raw_source", "_raw_row", strict=False)
+            elif ch.pulseframer is not None and "_raw_row" not in df.columns:
+                source, raw, _ = raw_location(ch.pulseframer, np.arange(len(df)))
+                df = df.with_columns(_raw_source=source, _raw_row=raw)
             buffer = io.BytesIO()
             df.write_parquet(buffer)
             zf.writestr(parquet_path, buffer.getvalue())
+            sha256[parquet_path] = hashlib.sha256(buffer.getvalue()).hexdigest()
             if trim_debug:
                 steps = ch.steps.trim_debug_info()
             else:
                 steps = ch.steps
             return dataclasses.replace(ch, df=pl.DataFrame(), df_history=[], noise=None, steps=steps, pulseframer=None)
 
-        with ZipFile(str(zip_path), "w") as zf:
+        sha256: dict[str, str] = {}
+        partial_path = zip_path.with_name(zip_path.name + ".partial")
+        with ZipFile(str(partial_path), "w") as zf:
             channels = {}
             bad_channels = {}
             for ch_num, ch in self.channels.items():
@@ -814,16 +979,20 @@ class Channels:
                 bad_channels[ch_num] = dataclasses.replace(badch, ch=ch)
             data = dataclasses.replace(self, channels=channels, bad_channels=bad_channels)
             pickle_file = "data_all.pkl"
-            zf.writestr(pickle_file, dill.dumps(data))
+            zf.writestr(pickle_file, mass2.safe_dill.dumps_signed((package_versions(), sha256, dill.dumps(data))))
+        os.replace(partial_path, zip_path)
 
     @staticmethod
-    def load_analysis(path: Path | str) -> "Channels":
+    def load_analysis(path: Path | str, allow_untrusted: bool = False) -> "Channels":
         """Load an analysis-in-progress from a zipfile
 
         Parameters
         ----------
         path : Path | str
             Zipfile that work was saved in.
+        allow_untrusted : bool, optional
+            Whether to load an archive whose `data_all.pkl` is unsigned or signed by an unknown key, by default False.
+            As for `load_recipes`, this makes you vulnerable to malicious files that execute arbitrary python code.
         """
         path = pathlib.Path(path)
         assert path.exists() and path.is_file()
@@ -843,48 +1012,300 @@ class Channels:
             Channel
                 The Channel `ch` but with `ch.df` updated, including any raw data backed by an LJH file
             """
+
             def _reload_leaf_chan(data_source: str | None) -> Channel | None:
                 """Reopen a single leaf raw-data path, if it's a file type mass2 knows how to reload."""
-                if data_source is not None and (data_source.endswith(".ljh") or data_source.endswith(".noi")):
+                if data_source is not None and data_source.endswith((".ljh", ".noi")) and os.path.exists(data_source):
                     return Channel.from_ljh(data_source)
                 return None
 
             pulseframer = None
+            raw_source = df["_raw_source"].to_numpy() if "_raw_source" in df else None
+            raw_row = df["_raw_row"].to_numpy() if "_raw_row" in df else None
+            df_with_raw_location = df
+            df = df.drop("_raw_source", "_raw_row", strict=False)
             sources = ch.header.pulse_data_sources
             if sources is not None:
                 restored_parts = [_reload_leaf_chan(src) for src in sources]
                 found_parts = [part for part in restored_parts if part is not None]
                 if restored_parts and len(found_parts) == len(restored_parts):
                     raw_df = pl.concat([part.df for part in found_parts], how="vertical")
-                    df = df.with_columns(raw_df)
                     pulseframer = mass2.core.misc.concat_pulseframers([part.pulseframer for part in found_parts])
+                    if raw_source is not None and raw_row is not None:
+                        offsets = np.cumsum([0] + [len(part.df) for part in found_parts])
+                        rows = offsets[raw_source] + raw_row
+                        raw_df = raw_df[rows]
+                        pulseframer = pulseframer.select_rows(rows) if pulseframer is not None else None
+                    df = df.with_columns(raw_df.select(pl.exclude(df.columns)))
             else:
                 ljh_backed_chan = _reload_leaf_chan(ch.header.data_source)
                 if ljh_backed_chan is not None:
-                    df = df.with_columns(ljh_backed_chan.df)
+                    raw_df = ljh_backed_chan.df
                     pulseframer = ljh_backed_chan.pulseframer
+                    if raw_row is not None:
+                        raw_df = raw_df[raw_row]
+                        pulseframer = pulseframer.select_rows(raw_row) if pulseframer is not None else None
+                    df = df.with_columns(raw_df.select(pl.exclude(df.columns)))
+            reloadable = any(src is not None and src.endswith((".ljh", ".noi")) for src in ch.header.leaf_data_sources())
+            if pulseframer is None and reloadable:
+                df = df_with_raw_location
             df_history = [df] * len(ch.steps)
-            noise = None
-            if ch.header.noise_data_source is not None:
+            if ch.header.noise_data_source is not None and os.path.exists(ch.header.noise_data_source):
                 noise = mass2.NoiseChannel.from_ljh(ch.header.noise_data_source)
-            return dataclasses.replace(ch, df=df, df_history=df_history, pulseframer=pulseframer, noise=noise)
+                noise_model = noise.model_noise(pulse_length=ch.n_samples)
+                ch = dataclasses.replace(ch, noise=noise_model)
+            return dataclasses.replace(ch, df=df, df_history=df_history, pulseframer=pulseframer)
 
         with ZipFile(path, "r") as zf:
             pickle_file = "data_all.pkl"
-            pickle_bytes = zf.read(pickle_file)
-            data: Channels = dill.loads(pickle_bytes)
+            loaded = mass2.safe_dill.loads_signed(zf.read(pickle_file), allow_untrusted=allow_untrusted)
+            if isinstance(loaded, Channels):
+                data, sha256 = loaded, None
+            else:
+                saved_versions, sha256, pickled = loaded
+                data = _unpickle_analysis(pickled, saved_versions, path)
+
+            def read_parquet(parquet_file: str) -> pl.DataFrame:
+                """Read one parquet member, after checking it against its SHA-256 hash in the signed pickle."""
+                parquet_bytes = zf.read(parquet_file)
+                if sha256 is not None and hashlib.sha256(parquet_bytes).hexdigest() != sha256[parquet_file]:
+                    raise mass2.safe_dill.UntrustedPayloadError(f"{parquet_file} in {path} was changed after it was saved.")
+                return pl.read_parquet(parquet_bytes)
 
             restored_channels = {}
             for ch_num, ch in data.channels.items():
                 parquet_file = f"data_chan{ch_num:04d}.parquet"
-                df = pl.read_parquet(zf.read(parquet_file))
+                df = read_parquet(parquet_file)
                 restored_channels[ch_num] = _restore_dataframe(ch, df)
 
             restored_bad_channels = {}
             for ch_num, badch in data.bad_channels.items():
                 parquet_file = f"data_bad_chan{ch_num:04d}.parquet"
-                df = pl.read_parquet(zf.read(parquet_file))
+                df = read_parquet(parquet_file)
                 ch = _restore_dataframe(badch.ch, df)
                 restored_bad_channels[ch_num] = dataclasses.replace(badch, ch=ch)
 
             return dataclasses.replace(data, channels=restored_channels, bad_channels=restored_bad_channels)
+
+
+def _record_failure(
+    failed: dict[int, BadChannel],
+    f: Callable[[Channel], Channel],
+    key: int,
+    channel: Channel,
+    ex: Exception,
+) -> None:
+    """Log a failed channel step and record a `BadChannel` entry.
+
+    Parameters
+    ----------
+    failed : dict[int, BadChannel]
+        Mapping of failed channel keys to `BadChannel` instances, updated in place.
+    f : Callable[[Channel], Channel]
+        Channel-mapping function that raised `ex`.
+    key : int
+        Channel identifier within the `Channels` collection.
+    channel : Channel
+        Original `Channel` object being processed when `ex` occurred.
+    ex : Exception
+        Exception raised while evaluating `f(channel)` or retrieving its result.
+    """
+    error_type: type = type(ex)
+    error_message: str = str(ex)
+    backtrace: str = traceback.format_exc()
+    print(f"{key=} {channel=} failed the step {f}")
+    print(f"{error_type=}")
+    print(f"{error_message=}")
+    failed[key] = channel.as_bad(error_type, error_message, backtrace)
+
+
+def _run_in_worker(
+    channel: Channel,
+    f: Callable[[Channel], Channel],
+    recreate_framer: Callable[[], "PulseDataFramer"] | None,
+) -> Channel:
+    """Restore `pulseframer` in a worker process if needed and apply `f` to `channel`.
+
+    Parameters
+    ----------
+    channel : Channel
+        Unpickled `Channel` instance in the worker process.
+    f : Callable[[Channel], Channel]
+        Function to apply to `channel`.
+    recreate_framer : Callable[[], PulseDataFramer] | None
+        Optional zero-argument callable (such as `PulseDataFramer.recreate_for_worker`)
+        used to recreate a live pulse framer in the worker when `channel.pulseframer` is `None`.
+
+    Returns
+    -------
+    Channel
+        The transformed `Channel` returned by `f`.
+    """
+    if channel.pulseframer is None and recreate_framer is not None:
+        framer = recreate_framer()
+        channel = dataclasses.replace(channel, pulseframer=framer)
+    return f(channel)
+
+
+def _iter_channel_results(
+    items: list[tuple[int, Channel]],
+    f: Callable[[Channel], Channel],
+    *,
+    use_multiprocessing: bool,
+    max_workers: int | None,
+) -> Iterator[tuple[int, Channel, Callable[[], Channel]]]:
+    """Yield `(key, channel, get_result)` tuples in sequential or completion order.
+
+    Parameters
+    ----------
+    items : list[tuple[int, Channel]]
+        Sequence of `(channel_key, channel)` pairs to process.
+    f : Callable[[Channel], Channel]
+        Function applied to each `Channel`.
+    use_multiprocessing : bool
+        Whether to execute `f` across worker processes via `ProcessPoolExecutor`.
+    max_workers : int | None
+        Maximum number of worker processes passed to `ProcessPoolExecutor`, or `None`
+        to let Python choose a default.
+
+    Yields
+    ------
+    tuple[int, Channel, Callable[[], Channel]]
+        Tuple of `(key, channel, get_result)` where calling `get_result()` returns the
+        mapped `Channel` or raises the exception produced for that channel.
+    """
+    if not use_multiprocessing or len(items) <= 1:
+        for key, channel in items:
+            # Bind `channel` by default arg so the closure does not capture loop state
+            yield key, channel, lambda ch=channel: f(ch)
+        return
+
+    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        future_to_item: dict[Future[Channel], tuple[int, Channel]] = {}
+        for key, channel in items:
+            recreate_framer = channel.pulseframer.recreate_for_worker if channel.pulseframer is not None else None
+            future = executor.submit(_run_in_worker, channel, f, recreate_framer)
+            future_to_item[future] = (key, channel)
+        for future in as_completed(future_to_item):
+            key, channel = future_to_item[future]
+            yield key, channel, future.result
+
+
+def _run_channel_map(
+    items: list[tuple[int, Channel]],
+    f: Callable[[Channel], Channel],
+    *,
+    allow_throw: bool,
+    use_multiprocessing: bool,
+    max_workers: int | None,
+    progress: Progress,
+    task: TaskID,
+) -> tuple[dict[int, Channel], dict[int, BadChannel]]:
+    """Execute `f` across `items`, handle per-channel errors, and advance progress.
+
+    Parameters
+    ----------
+    items : list[tuple[int, Channel]]
+        Sequence of `(channel_key, channel)` pairs to process.
+    f : Callable[[Channel], Channel]
+        Function applied to each `Channel`.
+    allow_throw : bool
+        If `True`, re-raise exceptions immediately instead of recording `BadChannel` entries.
+    use_multiprocessing : bool
+        Whether to run channel evaluations in a `ProcessPoolExecutor`.
+    max_workers : int | None
+        Maximum number of worker processes when `use_multiprocessing` is `True`.
+    progress : Progress
+        Active Rich `Progress` instance tracking task completion.
+    task : TaskID
+        Task identifier within `progress` to advance after each channel finishes.
+
+    Returns
+    -------
+    tuple[dict[int, Channel], dict[int, BadChannel]]
+        Pair of `(succeeded, failed)` dictionaries keyed by channel number.
+    """
+    succeeded: dict[int, Channel] = {}
+    failed: dict[int, BadChannel] = {}
+
+    for key, channel, get_result in _iter_channel_results(
+        items,
+        f,
+        use_multiprocessing=use_multiprocessing,
+        max_workers=max_workers,
+    ):
+        try:
+            succeeded[key] = get_result()
+        except KeyboardInterrupt:
+            raise
+        except Exception as ex:
+            if allow_throw:
+                raise
+            _record_failure(failed, f, key, channel, ex)
+        finally:
+            progress.advance(task)
+
+    return succeeded, failed
+
+
+def map_channels(
+    channels_obj: "Channels",
+    f: Callable[[Channel], Channel],
+    *,
+    allow_throw: bool = False,
+    use_multiprocessing: bool = True,
+    max_workers: int | None = None,
+    description: str = "Analyzing channels",
+) -> "Channels":
+    """Apply `f` to each Channel in `channels_obj`, optionally using multiprocessing.
+
+    Parameters
+    ----------
+    channels_obj : Channels
+        Source collection of channels and prior `bad_channels`.
+    f : Callable[[Channel], Channel]
+        Top-level picklable function that transforms a `Channel` into a new `Channel`.
+    allow_throw : bool, optional
+        If `True`, propagate exceptions instead of recording failed channels in
+        `bad_channels`, by default `False`.
+    use_multiprocessing : bool, optional
+        If `True`, run channel mapping in parallel worker processes; otherwise run
+        sequentially in the current process, by default `True`.
+    max_workers : int | None, optional
+        Maximum worker processes for `ProcessPoolExecutor`, or `None` for the default,
+        by default `None`.
+    description : str, optional
+        Label displayed in the progress bar, by default `"Analyzing channels"`.
+
+    Returns
+    -------
+    Channels
+        A new `Channels` instance preserving original channel ordering, restoring
+        original `pulseframer` instances where present, and merging any newly recorded
+        `BadChannel` entries.
+    """
+    items = list(channels_obj.channels.items())
+
+    with Progress() as progress:
+        task = progress.add_task(f"[cyan]{description}...", total=len(items))
+        succeeded, failed = _run_channel_map(
+            items,
+            f,
+            allow_throw=allow_throw,
+            use_multiprocessing=use_multiprocessing,
+            max_workers=max_workers,
+            progress=progress,
+            task=task,
+        )
+
+    new_channels: dict[int, Channel] = {}
+    for key, orig_ch in items:
+        if key not in succeeded:
+            continue
+        mapped_ch = succeeded[key]
+        if orig_ch.pulseframer is not None:
+            mapped_ch = dataclasses.replace(mapped_ch, pulseframer=orig_ch.pulseframer)
+        new_channels[key] = mapped_ch
+
+    new_bad_channels = mass2.misc.merge_dicts_ordered_by_keys(channels_obj.bad_channels, failed)
+    return Channels(new_channels, channels_obj.description, bad_channels=new_bad_channels)

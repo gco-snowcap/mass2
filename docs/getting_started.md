@@ -64,7 +64,7 @@ import pulsedata
 import mass2
 
 pn_pair = pulsedata.pulse_noise_ljh_pairs["bessy_20240727"]
-data = mass2.Channels.from_ljh_folder(pulse_folder=pn_pair.pulse_folder, noise_folder=pn_pair.noise_folder)
+data = mass2.Channels.from_ljh_folder(pulse_folder=pn_pair.pulse_folder).add_noise_analysis(noise_folder=pn_pair.noise_folder)
 ```
 
 The value returned, `data`, is a `mass2.Channels` object. At its heart is `data.channels`, a dictionary mapping from channel numbers to single-sensor objects of the type `mass2.Channel`.
@@ -72,8 +72,8 @@ The value returned, `data`, is a `mass2.Channels` object. At its heart is `data.
 When you create the `Channels`, there are options to exclude certain channels with problems, or limit the result to some maximum number of channels. For these needs, you can use the arguments `limit: int` and/or `exclude_ch_nums: Iterable[int]`. For instance, the following will return a `Channels` that omits channel 4220 and limits the output to no more than 5 channels (in fact, there will be only 1, given the data source has only one channel other than number 4220):
 
 ```python
-less_data = mass2.Channels.from_ljh_folder(
-    pulse_folder=pn_pair.pulse_folder, noise_folder=pn_pair.noise_folder, limit=5, exclude_ch_nums=[4220]
+less_data = mass2.Channels.from_ljh_folder(pulse_folder=pn_pair.pulse_folder, limit=5, exclude_ch_nums=[4220]).add_noise_analysis(
+    noise_folder=pn_pair.noise_folder
 )
 ```
 
@@ -85,7 +85,10 @@ If you want to create a single `mass2.Channel` object (not created as part of a 
 ```python
 pfile = pn_pair.pulse_folder / "20240727_run0002_chan4220.ljh"
 nfile = pn_pair.noise_folder / "20240727_run0000_chan4220.ljh"  # the noise file is optional
-ch = mass2.Channel.from_ljh(pfile, nfile)
+ch = mass2.Channel.from_ljh(pfile)
+nch = mass2.NoiseChannel.from_ljh(nfile)
+noise_model = nch.model_noise(ch.n_samples)
+ch = ch.with_noise(noise_model)
 ```
 
 To open a single LJH file and study it as a pure file, you can use the internal class `LJHFile`, like this:
@@ -316,7 +319,7 @@ def do_filter(ch: mass2.Channel) -> mass2.Channel:
 data = data.map(do_filter)
 ```
 
-The operation above (or the application of any 5-lag filter) will add new fields `("5lagx", "5lagy")` to the channel data frame. It will also add a new, last "step" in each channel's analysis "recipe". See more in [Saving your results](#saving-your-results-and-the-recipe-system) below. Here's how you can look at the last step and make its built-in debug plot. For optimal filter construction, the debug plot is simply a plot of the filter created in the step.
+The operation above (or the application of any 5-lag filter) will add new fields `("5lagx", "5lagy")` to the channel data frame. It will also add a new, last "step" in each channel's analysis "recipe". See more in [Saving your results](#saving-results-and-the-recipe-system) below. Here's how you can look at the last step and make its built-in debug plot. For optimal filter construction, the debug plot is simply a plot of the filter created in the step.
 
 ```python
 # mkdocs: render
@@ -331,14 +334,16 @@ The step also contains both the new optimal filter and the `FilterMaker` used to
 maker = step.filter_maker
 plt.clf()
 plt.subplot(221)
-plt.plot(maker.noise_autocorr[:100], ".-b")
-plt.plot(0, maker.noise_autocorr[0], "ok")
+acorr = maker.noise_model.model_autocorrelation(100)
+plt.plot(acorr, ".-b")
+plt.plot(0, acorr[0], "ok")
 plt.title("Noise autocorrelation")
 plt.xlabel(f"Lags (each lag = {maker.sample_time_sec * 1e6:.2f} µs)")
 
 plt.subplot(222)
-freq_khz = np.linspace(0, 0.5 * 1e-3 / maker.sample_time_sec, len(maker.noise_psd))
-plt.loglog(freq_khz[1:], maker.noise_psd[1:], "-g")
+freq, noise_psd = maker.noise_model.welch_psd
+freq_khz = freq / 1000
+plt.loglog(freq_khz[1:], noise_psd[1:], "-g")
 plt.xlabel("Frequency (kHz)")
 plt.title("Noise power spectral density")
 plt.ylabel("Noise PSD (arbs$^2$ / Hz)")
@@ -364,7 +369,7 @@ def dc_and_rough_cal2(ch: mass2.Channel) -> mass2.Channel:
 
     use_cal = pl.col("state_label") == "CAL2"
     use_dc = pl.lit(True)
-    line_names = ["CKAlpha", "NKAlpha", "OKAlpha", "FeLl", "FeLAlpha", "FeLBeta", "NiLAlpha", "NiLBeta", "CuLAlpha", "CuLBeta", 980]
+    line_names = ["CKAlpha", "NKAlpha", "OKAlpha", "FeLl", "FeLAlpha", "FeLBeta", "NiLAlpha", "NiLBeta", "CuLAlpha", "CuLBeta"]
     return (
         ch
         .rough_cal_combinatoric(
@@ -414,15 +419,15 @@ def do_multifit(ch: mass2.Channel) -> mass2.Channel:
         default_use_expr=(pl.col("state_label") == "CAL2"),
         default_bin_size=0.3,
     )
-    line_names = ["CKAlpha", "NKAlpha", "OKAlpha", "FeLl", "FeLAlpha", "NiLAlpha", "CuLAlpha", 980.0]
+    line_names = ["CKAlpha", "NKAlpha", "OKAlpha", "FeLl", "FeLAlpha", "NiLAlpha", "CuLAlpha"]
     dhigh = {"CuLAlpha": 12, "NiLAlpha": 12}
-    dlow = {980.0: 20}
     for line in line_names:
-        multifit = multifit.with_line(line, dlo=dlow.get(line, None), dhi=dhigh.get(line, None))
+        multifit = multifit.with_line(line, dhi=dhigh.get(line, None))
     return ch.multifit_mass_cal(multifit, STEP_WITH_ROUGH_CAL, "energy_5lagy_best")
 
 
 data = data.map(do_multifit)
+assert len(data.bad_channels) == 0
 ch = data.ch0
 plt.clf()
 ax1 = plt.subplot(211)
@@ -437,7 +442,7 @@ use_noncal = pl.col("state_label") == "SCAN3"
 ch.plot_hist("energy_5lagy_best", edges, axis=ax2, use_expr=use_noncal)
 plt.title("Calibrated energy, state='SCAN3'")
 plt.xlabel("Pulse energy (eV)")
-plt.xlim([0, 1000])
+plt.xlim(0, 1000)
 ```
 
 ## Saving results and the `Recipe` system
@@ -462,7 +467,7 @@ import tempfile, os
 output_dir = tempfile.TemporaryDirectory(prefix="mass2_getting_started")
 print(f"Test output lives in '{output_dir.name}'")
 
-columns_to_drop = ("subframecount", )
+columns_to_drop = ("subframecount",)
 for ch_num, ch in data.channels.items():
     filename = os.path.join(output_dir.name, f"output_test_chan{ch_num}.parquet")
     df = ch.df.drop(columns_to_drop)
@@ -488,7 +493,7 @@ This is similar, except that we use some new Polars tricks:
 2. `polars.concat()` to join rows from multiple dataframes
 
 ```python
-columns_to_drop = ("subframecount", )
+columns_to_drop = ("subframecount",)
 all_df = []
 for ch_num, ch in data.channels.items():
     df = ch.df.drop(columns_to_drop).with_columns(ch_num=pl.lit(ch_num))
@@ -527,9 +532,7 @@ Once a `mass2.Channels` object is created from raw LJH files, an existing recipe
 
 ```python
 pn_pair = pulsedata.pulse_noise_ljh_pairs["bessy_20240727"]
-data_replay = mass2.Channels.from_ljh_folder(
-    pulse_folder=pn_pair.pulse_folder, noise_folder=pn_pair.noise_folder
-).with_experiment_state_by_path()
+data_replay = mass2.Channels.from_ljh_folder(pulse_folder=pn_pair.pulse_folder).with_experiment_state_by_path()
 data_replay = data_replay.load_recipes(trimmed_recipe_filename)
 
 # Verify that the expected columns exist in the replay and have identical values

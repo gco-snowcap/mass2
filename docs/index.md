@@ -15,6 +15,7 @@ With raw pulse records and Mass, you can:
 * Analyze data from one or more raw pulse data files per detector.
 * Analyze a fixed dataset taken in the past, or perform "online" analysis of a dataset still being acquired.
 * Analyze data from time-division multiplexed (TDM) and microwave-multiplexed (µMUX) systems.
+* Easily run heavy single-channel analysis tasks in parallel on multiple CPUs.
 * Compute and apply "optimal filters" of various types.
 
 With or without raw pulse records, further analysis tasks that Mass helps with include:
@@ -34,3 +35,13 @@ Mass2 is built around a few core technologies:
 4. [LMFIT](https://lmfit.github.io/lmfit-py/). Convenient non-linear curve fitting.
 
 A particularly important change is that Mass 2 leverages Pola.rs for data organization. Therefore, for a critical portion of the code, the larger open-source software community provides the documentation, bug fixes, and testing.
+
+### Regenerating documentation
+
+```bash
+# To serve a local copy on port 8000 at `localhost:8000/mass2`
+mkdocs serve
+
+# To build and deploy a copy to https://usnistgov.github.io/mass2/
+mkdocs gh-deploy
+```

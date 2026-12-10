@@ -11,183 +11,8 @@ from numpy.typing import ArrayLike, NDArray
 from dataclasses import dataclass
 from abc import ABC, abstractmethod
 
-from mass2.mathstat.toeplitz import SymmetricToeplitz
-from mass2.core.misc import plot_zoomable
-
-
-@dataclass(frozen=True)
-class ToeplitzWhitener:
-    """An object that can perform approximate noise whitening.
-
-    For an ARMA(p,q) noise model, mutliply by (or solve) the matrix W (or its
-    transpose), where W is the Toeplitz approximation to the whitening matrix V.
-    A whitening matrix V means that if R is the ARMA noise covariance matrix,
-    then VRV' = I. While W only approximately satisfies this, it has some handy
-    properties that make it a useful replacement. (In particular, it has the
-    time-transpose property that if you zero-pad the beginning of vector v and
-    shift the remaining elements, then the same is done to Wv.)
-
-    The callable function object returns Wv or WM if called with
-    vector v or matrix M. Other methods:
-
-    * `tw.whiten(v)` returns Wv; it is equivalent to `tw(v)`
-    * `tw.solveWT(v)` returns inv(W')*v
-    * `tw.applyWT(v)` returns W'v
-    * `tw.solveW(v)` returns inv(W)*v
-
-    Arguments
-    ---------
-    theta : np.ndarray
-        The moving-average (MA) process coefficients
-    phi : np.ndarray
-        The autoregressive (AR) process coefficients
-
-    Returns
-    -------
-    ToeplitzWhitener
-        Object that can perform approximate, time-invariant noise whitening.
-
-    Raises
-    ------
-    ValueError
-        If the operative methods are passed an array of dimension higher than 2.
-    """
-
-    theta: np.ndarray
-    phi: np.ndarray
-
-    @property
-    def p(self) -> int:
-        """Return the autoregressive order"""
-        return len(self.phi) - 1
-
-    @property
-    def q(self) -> int:
-        """Return the moving-average order"""
-        return len(self.theta) - 1
-
-    def whiten(self, v: ArrayLike) -> np.ndarray:
-        "Return whitened vector (or matrix of column vectors) Wv"
-        return self(v)
-
-    def __call__(self, v: ArrayLike) -> np.ndarray:
-        "Return whitened vector (or matrix of column vectors) Wv"
-        v = np.asarray(v)
-        if v.ndim > 3:
-            raise ValueError("v must be an array of dimension 1 or 2")
-        elif v.ndim == 2:
-            w = np.zeros_like(v)
-            for i in range(v.shape[1]):
-                w[:, i] = self(v[:, i])
-            return w
-
-        # Multiply by the Toeplitz AR matrix to make the MA*w vector.
-        N = len(v)
-        y = self.phi[0] * v
-        for i in range(1, 1 + self.p):
-            y[i:] += self.phi[i] * v[:-i]
-
-        # Second, solve the MA matrix (a banded, lower-triangular Toeplitz matrix with
-        # q non-zero subdiagonals.)
-        y[0] /= self.theta[0]
-        if N == 1:
-            return y
-        for i in range(1, min(self.q, N)):
-            for j in range(i):
-                y[i] -= y[j] * self.theta[i - j]
-            y[i] /= self.theta[0]
-        for i in range(self.q, N):
-            for j in range(i - self.q, i):
-                y[i] -= y[j] * self.theta[i - j]
-            y[i] /= self.theta[0]
-        return y
-
-    def solveW(self, v: ArrayLike) -> np.ndarray:
-        "Return unwhitened vector (or matrix of column vectors) inv(W)*v"
-        v = np.asarray(v)
-        if v.ndim > 3:
-            raise ValueError("v must be dimension 1 or 2")
-        elif v.ndim == 2:
-            r = np.zeros_like(v)
-            for i in range(v.shape[1]):
-                r[:, i] = self.solveW(v[:, i])
-            return r
-
-        # Multiply by the Toeplitz MA matrix to make the AR*w vector.
-        N = len(v)
-        y = self.theta[0] * v
-        for i in range(1, 1 + self.q):
-            y[i:] += self.theta[i] * v[:-i]
-
-        # Second, solve the AR matrix (a banded, lower-triangular Toeplitz matrix with
-        # p non-zero subdiagonals.)
-        y[0] /= self.phi[0]
-        if N == 1:
-            return y
-        for i in range(1, min(self.p, N)):
-            for j in range(i):
-                y[i] -= y[j] * self.phi[i - j]
-            y[i] /= self.phi[0]
-        for i in range(self.p, N):
-            for j in range(i - self.p, i):
-                y[i] -= y[j] * self.phi[i - j]
-            y[i] /= self.phi[0]
-        return y
-
-    def solveWT(self, v: ArrayLike) -> np.ndarray:
-        "Return vector (or matrix of column vectors) inv(W')*v"
-        v = np.asarray(v)
-        if v.ndim > 3:
-            raise ValueError("v must be dimension 1 or 2")
-        elif v.ndim == 2:
-            r = np.zeros_like(v)
-            for i in range(v.shape[1]):
-                r[:, i] = self.solveWT(v[:, i])
-            return r
-
-        N = len(v)
-        y = np.array(v)
-        y[N - 1] /= self.phi[0]
-        for i in range(N - 2, -1, -1):
-            f = min(self.p + 1, N - i)
-            y[i] -= y[i + 1 : i + f] @ self.phi[1:f]
-            y[i] /= self.phi[0]
-        return np.correlate(y, self.theta, "full")[self.q :]
-
-    def applyWT(self, v: ArrayLike) -> np.ndarray:
-        """Return vector (or matrix of column vectors) W'v"""
-        v = np.asarray(v)
-        if v.ndim > 3:
-            raise ValueError("v must be dimension 1 or 2")
-        elif v.ndim == 2:
-            r = np.zeros_like(v)
-            for i in range(v.shape[1]):
-                r[:, i] = self.applyWT(v[:, i])
-            return r
-
-        N = len(v)
-        y = np.array(v)
-        y[N - 1] /= self.theta[0]
-        for i in range(N - 2, -1, -1):
-            f = min(self.q + 1, N - i)
-            y[i] -= y[i + 1 : i + f] @ self.theta[1:f]
-            y[i] /= self.theta[0]
-        return np.correlate(y, self.phi, "full")[self.p :]
-
-    def W(self, N: int) -> np.ndarray:
-        """Return the full, approximate whitening matrix.
-
-        Normally the full W is large and slow to use. But it's here so you can
-        easily test that W(len(v))*v == whiten(v), and similar.
-        """
-        AR = np.zeros((N, N), dtype=float)
-        MA = np.zeros((N, N), dtype=float)
-        for i in range(N):
-            for j in range(max(0, i - self.p), i + 1):
-                AR[i, j] = self.phi[i - j]
-            for j in range(max(0, i - self.q), i + 1):
-                MA[i, j] = self.theta[i - j]
-        return np.linalg.solve(MA, AR)
+from .misc import plot_zoomable
+from .noise_algorithms import NoiseModel
 
 
 def band_limit(modelmatrix: np.ndarray, sample_time_sec: float, fmax: float | None, f_3db: float | None) -> None:
@@ -205,7 +30,8 @@ def band_limit(modelmatrix: np.ndarray, sample_time_sec: float, fmax: float | No
     fmax : Optional[float]
         The hard maximum frequency (units are inverse of `sample_time_sec` units, or Hz)
     f_3db : Optional[float]
-        The 1-pole low-pass filter's 3 dB point (same units as `fmax`)
+        The low-pass filter's corner frequency (same units as `fmax`): amplitudes are scaled by
+        1/(1 + (f/f_3db)^2), which is -6 dB at `f_3db` (the power response of a 1-pole filter)
     """
     if fmax is None and f_3db is None:
         return
@@ -453,7 +279,7 @@ class Filter1Lag(Filter):
         assert nsamp == len(self.values)
         dotproduct = x @ self.values
 
-        peak_x = np.zeros_like(x)
+        peak_x = np.zeros_like(dotproduct)
         peak_y = dotproduct
         return peak_y, peak_x
 
@@ -538,37 +364,14 @@ class FilterMaker:
         its constant averaged value before creating filters.  Also, one filter
         (filt_baseline_pretrig) is designed to infer the baseline using only
         `n_pretrigger` samples at the start of a record.
-    noise_autocorr : Optional[ArrayLike]
-        The autocorrelation function of the noise, where the lag spacing is
-        assumed to be the same as the sample period of `avg_signal`.
-    noise_psd : Optional[ArrayLike]
-        The noise power spectral density.  If not None, then it must be of length (2N+1),
-        where N is the length of `avg_signal`, and its values are assumed to cover the
-        non-negative frequencies from 0, 1/Delta, 2/Delta,.... up to the Nyquist frequency.
-        If None, then method `compute_fourier()` will not work.
-    whitener : Optional[ToeplitzWhitener]
-        An optional function object which, when called, whitens a vector or the
-        columns of a matrix. Supersedes `noise_autocorr` if both are given.
+    noise_model : NoiseModel
+        An object meeting the NoiseModel standard, able to whiten vectors (or column vectors of a matrix),
+        estimate the power spectral density of the noise, or give the noise autocorrelation function.
     sample_time_sec : float
-        The time step between samples in `avg_signal` and `noise_autocorr` (in seconds).
+        The time step between samples in `avg_signal` (in seconds).
         This must be given if `fmax` or `f_3db` are ever to be used.
     peak : float
         The peak amplitude of the standard signal
-
-
-    Notes
-    -----
-
-    * If both `noise_autocorr` and `whitener` are None, then methods `compute_5lag` and
-    `compute_ats` will both fail, as they require a time-domain characterization of the
-    noise.
-
-    * The units of `noise_autocorr` are the square of the units used in `signal_model` and/or
-    `peak`. The units of `whitener` are the inverse of the signal units.  Any rescaling of the
-    noise autocorrelation or whitener does not affect any filter values, but only
-    the predicted signal/noise ratios.
-
-    * The units of `noise_psd` are square signal units, per Hertz.
 
     Returns
     -------
@@ -578,10 +381,8 @@ class FilterMaker:
 
     signal_model: NDArray
     n_pretrigger: int
-    noise_autocorr: NDArray | None = None
-    noise_psd: NDArray | None = None
+    noise_model: NoiseModel
     dt_model: NDArray | None = None
-    whitener: ToeplitzWhitener | None = None
     sample_time_sec: float = 0.0
     peak: float = 0.0
 
@@ -630,29 +431,20 @@ class FilterMaker:
         if cut_pre < 0 or cut_post < 0:
             raise ValueError(f"(cut_pre,cut_post)=({cut_pre},{cut_post}), but neither can be negative")
 
-        if self.noise_autocorr is None and self.whitener is None:
-            raise ValueError("FilterMaker must have noise_autocorr or whitener arguments to generate 1-lag filters")
-        noise_autocorr = self._compute_autocorr(cut_pre, cut_post)
         avg_signal, peak, _ = self._normalize_signal(cut_pre, cut_post)
-
-        n = len(avg_signal)
-        assert len(noise_autocorr) >= n, "Noise autocorrelation vector is too short for signal size"
-        pulse_model = np.vstack((avg_signal, np.ones_like(avg_signal)))
+        pulse_model = avg_signal
+        if not self.noise_model.project_offset:
+            pulse_model = np.column_stack((avg_signal, np.ones_like(avg_signal)))
         if constraints is not None:
-            pulse_model = np.vstack((pulse_model, constraints))
-        assert pulse_model.shape[1] == n
+            pulse_model = np.column_stack((pulse_model, constraints))
 
-        noise_corr = noise_autocorr[:n]
-        NoiseR = SymmetricToeplitz.fromFirstCol(noise_corr)
-        Rinv_model = NoiseR.solve(pulse_model.T)
-        A = pulse_model @ Rinv_model
-        all_filters = np.linalg.solve(A, Rinv_model.T)
+        all_filters = self.noise_model.optimal_fitter(pulse_model)
         filt_noconst = all_filters[0]
 
         band_limit(filt_noconst, self.sample_time_sec, fmax, f_3db)
 
         self._normalize_filter(filt_noconst, avg_signal)
-        variance = bracketR(filt_noconst, noise_corr)
+        variance = float(self.noise_model.variance_of_linear_combination(filt_noconst))
 
         # Set weights in the cut_pre and cut_post windows to 0
         if cut_pre > 0 or cut_post > 0:
@@ -661,7 +453,7 @@ class FilterMaker:
         if variance <= 0:
             vdv = np.inf
         else:
-            vdv = peak / (8 * np.log(2) * variance) ** 0.5
+            vdv = abs(peak) / (8 * np.log(2) * variance) ** 0.5
         return Filter1Lag(
             filt_noconst,
             peak,
@@ -753,31 +545,24 @@ class FilterMaker:
         if cut_pre < 0 or cut_post < 0:
             raise ValueError(f"(cut_pre,cut_post)=({cut_pre},{cut_post}), but neither can be negative")
 
-        if self.noise_autocorr is None and self.whitener is None:
-            raise ValueError("FilterMaker must have noise_autocorr or whitener arguments to generate 5-lag filters")
-        noise_autocorr = self._compute_autocorr(cut_pre, cut_post)
         avg_signal, peak, _ = self._normalize_signal(cut_pre, cut_post)
 
         shorten = 2  # for 5-lag convolution
         truncated_signal = avg_signal[shorten:-shorten]
-        n = len(truncated_signal)
-        assert len(noise_autocorr) >= n, "Noise autocorrelation vector is too short for signal size"
-        pulse_model = np.vstack((truncated_signal, np.ones_like(truncated_signal)))
+        pulse_model = truncated_signal
+        if not self.noise_model.project_offset:
+            pulse_model = np.column_stack((truncated_signal, np.ones_like(truncated_signal)))
         if constraints is not None:
-            pulse_model = np.vstack((pulse_model, constraints))
-        assert pulse_model.shape[1] == n
+            pulse_model = np.column_stack((pulse_model, constraints))
 
-        noise_corr = noise_autocorr[:n]
-        NoiseR = SymmetricToeplitz.fromFirstCol(noise_corr)
-        Rinv_model = NoiseR.solve(pulse_model.T)
-        A = pulse_model @ Rinv_model
-        all_filters = np.linalg.solve(A, Rinv_model.T)
+        N = len(truncated_signal)
+        all_filters = self.noise_model.with_pulse_length(N).optimal_fitter(pulse_model)
         filt_noconst = all_filters[0]
 
         band_limit(filt_noconst, self.sample_time_sec, fmax, f_3db)
 
         self._normalize_5lag_filter(filt_noconst, avg_signal)
-        variance = bracketR(filt_noconst, noise_corr)
+        variance = float(self.noise_model.variance_of_linear_combination(filt_noconst))
 
         # Set weights in the cut_pre and cut_post windows to 0
         if cut_pre > 0 or cut_post > 0:
@@ -786,7 +571,7 @@ class FilterMaker:
         if variance <= 0:
             vdv = np.inf
         else:
-            vdv = peak / (8 * np.log(2) * variance) ** 0.5
+            vdv = abs(peak) / (8 * np.log(2) * variance) ** 0.5
         return Filter5Lag(
             filt_noconst,
             peak,
@@ -898,63 +683,47 @@ class FilterMaker:
         ValueError
             Under various conditions where arguments are inconsistent with the data
         """
-        # Make sure we have either a noise PSD or an autocorrelation or a whitener
-        if self.noise_psd is None:
-            raise ValueError("FilterMaker must have noise_psd to generate a Fourier filter")
+        # Make sure we have the prerequisites for Fourier calculation
+        if self.sample_time_sec <= 0 and not (fmax is None and f_3db is None):
+            raise ValueError("FilterMaker must have a sample_time_sec if it's to be smoothed with fmax or f_3db")
         if cut_pre < 0 or cut_post < 0:
             raise ValueError(f"(cut_pre,cut_post)=({cut_pre},{cut_post}), but neither can be negative")
 
         avg_signal, peak, _ = self._normalize_signal(cut_pre, cut_post)
-        noise_psd = np.asarray(self.noise_psd)
 
         # Terminology: the `avg_signal` vector will be "shortened" by `shorten` _on each end.
         # That's to permit 5-lag filtering (where we step the filter by ±2 lags either direction from 0 lag).
         # The `avg_signal` was already "reduced" in length by (cut_pre, cut_post), for a total
         # `reduction` of `2 * shorten + (cut_pre + cut_post)`.
         shorten = 2  # to use in 5-lag style
-        reduction = 2 * shorten + (cut_pre + cut_post)
 
-        truncated_avg_signal = avg_signal[shorten:-shorten]
-        len_reduced_psd = len(noise_psd) - (reduction + 1) // 2
+        truncated_avg_signal = avg_signal[shorten + cut_pre : -(shorten + cut_post)]
         window = 1.0
         sig_ft = np.fft.rfft(truncated_avg_signal * window)
+        n_psd = len(sig_ft)
+        _, noise_psd = self.noise_model.model_psd(n_psd)
 
-        if len(sig_ft) != len_reduced_psd:
-            raise ValueError(f"signal real DFT and noise PSD are not the same length ({len(sig_ft)} and {len_reduced_psd})")
-
-        # Careful with PSD: "shorten" it by converting into a real space autocorrelation,
-        # truncating the middle, and going back to Fourier space
-        if reduction > 0:
-            noise_autocorr = np.fft.irfft(noise_psd)
-            noise_autocorr = np.hstack((noise_autocorr[: len_reduced_psd - 1], noise_autocorr[-len_reduced_psd:]))
-            noise_psd = np.abs(np.fft.rfft(noise_autocorr))
-        sig_ft_weighted = sig_ft / noise_psd
+        sig_ft_weighted = np.zeros_like(sig_ft, dtype=np.complex128)
+        valid = np.isfinite(noise_psd) & (noise_psd > 0.0)
+        sig_ft_weighted[valid] = sig_ft[valid] / noise_psd[valid]
 
         # Band-limit
         if fmax is not None or f_3db is not None:
-            f_nyquist = 0.5 / self.sample_time_sec
-            freq = np.linspace(0, f_nyquist, len_reduced_psd, dtype=float)
+            freq = np.fft.rfftfreq(len(truncated_avg_signal), d=self.sample_time_sec)
             if fmax is not None:
                 sig_ft_weighted[freq > fmax] = 0.0
             if f_3db is not None:
                 sig_ft_weighted /= 1 + (freq * 1.0 / f_3db) ** 2
 
         sig_ft_weighted[0] = 0.0
-        filt_fourier = np.fft.irfft(sig_ft_weighted) / window
+        filt_fourier = np.fft.irfft(sig_ft_weighted, n=len(truncated_avg_signal)) / window
         self._normalize_5lag_filter(filt_fourier, avg_signal)
         # Set weights in the cut_pre and cut_post windows to 0
         if cut_pre > 0 or cut_post > 0:
             filt_fourier = np.hstack([np.zeros(cut_pre), filt_fourier, np.zeros(cut_post)])
 
-        # How we compute the uncertainty depends on whether there's a noise autocorrelation result
-        if self.noise_autocorr is None:
-            noise_ft_squared = (len(noise_psd) - 1) / self.sample_time_sec * noise_psd
-            kappa = (np.abs(sig_ft) ** 2 / noise_ft_squared)[1:].sum()
-            variance_fourier = 1.0 / kappa
-        else:
-            ac = np.array(self.noise_autocorr)[: len(filt_fourier)]
-            variance_fourier = bracketR(filt_fourier, ac)
-        vdv = peak / (8 * np.log(2) * variance_fourier) ** 0.5
+        variance_fourier = float(self.noise_model.variance_of_linear_combination(filt_fourier))
+        vdv = abs(peak) / (8 * np.log(2) * variance_fourier) ** 0.5
         return Filter5Lag(
             filt_fourier,
             peak,
@@ -999,14 +768,11 @@ class FilterMaker:
         ValueError
             Under various conditions where arguments are inconsistent with the data
         """
-        if self.noise_autocorr is None and self.whitener is None:
-            raise ValueError("FilterMaker must have noise_autocorr or whitener arguments to generate ATS filters")
         if self.dt_model is None:
             raise ValueError("FilterMaker must have dt_model to generate ATS filters")
-        if self.sample_time_sec is None and not (fmax is None and f_3db is None):
+        if self.sample_time_sec <= 0 and not (fmax is None and f_3db is None):
             raise ValueError("FilterMaker must have a sample_time_sec if it's to be smoothed with fmax or f_3db")
 
-        noise_autocorr = self._compute_autocorr(cut_pre, cut_post)
         avg_signal, peak, dt_model = self._normalize_signal(cut_pre, cut_post)
 
         ns = len(avg_signal)
@@ -1016,35 +782,26 @@ class FilterMaker:
         if cut_pre + cut_post >= ns:
             raise ValueError(f"cut_pre+cut_post = {cut_pre + cut_post} but should be < {ns}")
 
-        MT = np.vstack((avg_signal, dt_model, np.ones(ns)))
+        M = np.column_stack((avg_signal, dt_model))
+        if not self.noise_model.project_offset:
+            M = np.column_stack((M, np.ones(ns)))
 
-        if self.whitener is not None:
-            WM = self.whitener(MT.T)
-            A = WM.T @ WM
-            Ainv = np.linalg.inv(A)
-            WtWM = self.whitener.applyWT(WM)
-            filt = Ainv @ (WtWM.T)
-
-        else:
-            assert len(noise_autocorr) >= ns
-            noise_corr = noise_autocorr[:ns]
-            NoiseR = SymmetricToeplitz.fromFirstCol(noise_corr)
-            Rinv_model = NoiseR.solve(MT.T)
-            A = MT @ Rinv_model
-            filt = np.linalg.solve(A, Rinv_model.T)
-
+        filt = self.noise_model.optimal_fitter(M)
         band_limit(filt.T, self.sample_time_sec, fmax, f_3db)
+        filt = np.linalg.solve(filt @ M, filt)
 
         if cut_pre > 0 or cut_post > 0:
             nfilt = filt.shape[0]
             filt = np.hstack([np.zeros((nfilt, cut_pre), dtype=float), filt, np.zeros((nfilt, cut_post), dtype=float)])
+        variance = float(self.noise_model.variance_of_linear_combination(filt[0]))
 
         filt_noconst = filt[0]
         filt_dt = filt[1]
-        filt_baseline = filt[2]
+        filt_baseline = np.zeros(len(filt_noconst))
+        npre = self.n_pretrigger - cut_pre
+        filt_baseline[:npre] += 1.0 / npre
 
-        variance = bracketR(filt_noconst, noise_autocorr)
-        vdv = peak / (np.log(2) * 8 * variance) ** 0.5
+        vdv = abs(peak) / (np.log(2) * 8 * variance) ** 0.5
         return FilterATS(
             filt_noconst,
             peak,
@@ -1077,11 +834,8 @@ class FilterMaker:
         np.ndarray
             The noise autocorrelation of the appropriate length. Or a length-0 array if not known.
         """
-        # If there's an autocorrelation, cut it down to length.
-        if self.noise_autocorr is None:
-            return np.array([], dtype=float)
-        N = len(np.asarray(self.signal_model))
-        return np.asarray(self.noise_autocorr)[: N - (cut_pre + cut_post)]
+        N = len(np.asarray(self.signal_model)) - (cut_pre + cut_post)
+        return self.noise_model.model_autocorrelation(N, normalize=False)
 
     def _normalize_signal(self, cut_pre: int = 0, cut_post: int = 0) -> tuple[np.ndarray, float, np.ndarray]:
         """Compute the normalized signal, peak value, and first-order arrival-time model.
@@ -1105,9 +859,10 @@ class FilterMaker:
         ValueError
             If negative numbers of samples are to be cut, or the entire record is to be cut.
         """
-        avg_signal = np.array(self.signal_model)
+        avg_signal = np.array(self.signal_model, dtype=float)
         ns = len(avg_signal)
-        pre_avg = avg_signal[cut_pre : self.n_pretrigger - 1].mean()
+        pre_start = cut_pre if cut_pre < self.n_pretrigger - 1 else 0
+        pre_avg = avg_signal[pre_start : max(self.n_pretrigger - 1, 1)].mean()
 
         if cut_pre < 0 or cut_post < 0:
             raise ValueError(f"(cut_pre,cut_post)=({cut_pre},{cut_post}), but neither can be negative")
@@ -1130,7 +885,8 @@ class FilterMaker:
         # avg_signal: normalize to have unit peak
         avg_signal -= pre_avg
 
-        rescale = 1 / np.max(avg_signal)
+        lo, hi = np.min(avg_signal), np.max(avg_signal)
+        rescale = 1 / (lo if -lo > hi else hi)
         avg_signal *= rescale
         avg_signal[: self.n_pretrigger] = 0.0
         avg_signal = avg_signal[cut_pre : ns - cut_post]
@@ -1143,7 +899,8 @@ class FilterMaker:
 
     @staticmethod
     def _normalize_5lag_filter(f: np.ndarray, avg_signal: np.ndarray) -> None:
-        """Rescale 5-lag filter `f` in-place so that it gives unit response to avg_signal
+        """Rescale 5-lag filter `f` in-place so that it gives unit response to `avg_signal`.
+        Also subtract constant to make it have zero response to a constant.
 
         Parameters
         ----------
@@ -1153,6 +910,7 @@ class FilterMaker:
             The signal to which filter `f` should give unit response
         """
         assert len(f) <= len(avg_signal) - 4
+        f -= f.mean()
         conv = np.zeros(5, dtype=float)
         for i in range(5):
             conv[i] = f @ avg_signal[i : i + len(f)]
@@ -1164,7 +922,8 @@ class FilterMaker:
 
     @staticmethod
     def _normalize_filter(f: np.ndarray, avg_signal: np.ndarray) -> None:
-        """Rescale single-lag filter `f` in-place so that it gives unit response to avg_signal
+        """Rescale single-lag filter `f` in-place so that it gives unit response to `avg_signal`.
+        Also subtract constant to make it have zero response to a constant.
 
         Parameters
         ----------
@@ -1174,24 +933,5 @@ class FilterMaker:
             The signal to which filter `f` should give unit response
         """
         assert len(f) == len(avg_signal)
+        f -= f.mean()
         f *= 1 / (f @ avg_signal)
-
-
-def bracketR(q: NDArray, noise: NDArray) -> float:
-    """Return the dot product (q^T R q) for vector <q> and matrix R constructed from
-    the vector <noise> by R_ij = noise_|i-j|.  We don't want to construct the full matrix
-    R because for records as long as 10,000 samples, the matrix will consist of 10^8 floats
-    (800 MB of memory).
-    """
-
-    if len(noise) < len(q):
-        raise ValueError(f"Vector q (length {len(q)}) cannot be longer than the noise (length {len(noise)})")
-    n = len(q)
-    r = np.zeros(2 * n - 1, dtype=float)
-    r[n - 1 :] = noise[:n]
-    r[n - 1 :: -1] = noise[:n]
-    dot = 0.0
-    for i in range(n):
-        row_i = r[n - i - 1 : 2 * n - i - 1]
-        dot += q[i] * (row_i @ q)
-    return dot

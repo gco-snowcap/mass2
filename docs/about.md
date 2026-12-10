@@ -6,6 +6,7 @@ MASS is the work of physicists from [Quantum Sensors Division](https://www.nist.
 * [Joe Fowler](https://github.com/joefowler/), project director
 * [Galen O'Neil](https://github.com/ggggggggg/), co-director
 * [Dan Becker](https://github.com/danbek/)
+* [Daniel Unger](https://github.com/unger-daniel)
 * [Young-Il Joe](https://github.com/jojo978/)
 * [Jamie Titus](https://github.com/cjtitus)
 * [Joshua Ho](https://github.com/jsh162)
@@ -13,5 +14,5 @@ MASS is the work of physicists from [Quantum Sensors Division](https://www.nist.
 * Many collaborators, who have made many bug reports, bug fixes, and feature requests.
 
 ## Major Versions
-* MASS version 2 was begin in August 2025. It is still in beta status. Find it at <https://github.com/usnistgov/mass2>
-* MASS version 1 was begun in November 2010. Bug-fix development continues. Find it at <https://github.com/usnistgov/mass>
+* MASS version 2 was begin in August 2025. Find it at <https://github.com/usnistgov/mass2>
+* MASS version 1 was begun in November 2010. Find it at <https://github.com/usnistgov/mass>

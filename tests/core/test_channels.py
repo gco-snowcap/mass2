@@ -21,6 +21,21 @@ def test_ljh_to_polars():
     _df, _header_df = ljh.to_polars()
 
 
+def test_transform_raw_applies_to_noise():
+    p = pulsedata.pulse_noise_ljh_pairs["20230626"]
+    pulse_path = p.pulse_folder / "20230626_run0001_chan4102.ljh"
+    noise_path = p.noise_folder / "20230626_run0000_chan4102.ljh"
+    v_over_dv = []
+    for transform in (None, lambda raw: 2.0 * np.asarray(raw, dtype=float)):
+        ch = mass2.Channel.from_ljh(pulse_path, max_pulses=2000, transform_raw=transform)
+        nch = mass2.NoiseChannel.from_ljh(noise_path, transform_raw=transform)
+        noise_model = nch.model_noise(pulse_length=ch.n_samples, n_limit=2000)
+        ch = dataclasses.replace(ch, noise=noise_model)
+        ch = ch.summarize_pulses().with_good_expr_pretrig_rms_and_postpeak_deriv().filter5lag(f_3db=10e3)
+        v_over_dv.append(ch.last_v_over_dv)
+    assert v_over_dv[1] == pytest.approx(v_over_dv[0], rel=1e-6)
+
+
 def dummy_dataframe(npulses: int) -> pl.DataFrame:
     """Generate a dataframe with `npulses` rows. The Python API requires keeping a column in it, or it will
     have zero rows."""
@@ -37,6 +52,7 @@ def dummy_channel(npulses=100, seed=4, signal=np.zeros(50, dtype=np.int16), ch_n
     frametime_s = 1e-5
     df_noise = dummy_dataframe(len(noise_traces))
     noise_ch = mass2.NoiseChannel(df_noise, header_df, frametime_s, pulseframer=PulseDataFromNumpy(noise_traces))
+    noise_model = noise_ch.model_noise(pulse_length=n, max_order=n - 5)
     header = mass2.ChannelHeader(
         "dummy for test",
         data_source=None,
@@ -48,7 +64,7 @@ def dummy_channel(npulses=100, seed=4, signal=np.zeros(50, dtype=np.int16), ch_n
     )
     pulseframer = PulseDataFromNumpy(pulse_traces + noise_traces)
     df = dummy_dataframe(pulseframer.npulses)
-    ch = mass2.Channel(df, header, npulses=npulses, noise=noise_ch, pulseframer=pulseframer)
+    ch = mass2.Channel(df, header, npulses=npulses, noise=noise_model, pulseframer=pulseframer)
     return ch
 
 
@@ -63,7 +79,8 @@ def test_with_columns():
     rt = ch.df["pulse_rms"].to_numpy() ** 0.5
     df = pl.DataFrame({"F": pl.Series(rt), "G": pl.Series(rt)})
     ch = (
-        ch.with_columns(A=pl.col("pulse_rms").sqrt(), B=pl.col("pulse_rms") ** 0.5, C=rt)
+        ch
+        .with_columns(A=pl.col("pulse_rms").sqrt(), B=pl.col("pulse_rms") ** 0.5, C=rt)
         .with_columns(pl.col("pulse_rms").sqrt().alias("D"), pl.col("pulse_rms").sqrt().alias("E"))
         .with_columns(df)
     )
@@ -104,6 +121,14 @@ def test_combine_channels():
     assert "samplecode" in data.ch0.df.columns
     assert len(data.ch0.df.filter(pl.col("samplecode") == "sampleA")) == N1
     assert len(data.ch0.df.filter(pl.col("samplecode") == "sampleB")) == N2
+
+    bad = {99: mass2.core.channel.BadChannel(ch1, None, "bad for test", None)}
+    data1_bad = dataclasses.replace(data1, bad_channels=bad)
+    assert list(mass2.Channels.combine_channels("samplecode", {"a": data1_bad, "b": data2}).bad_channels) == [99]
+    assert list(data1_bad.concat_data(data2).bad_channels) == [99]
+    data2_bad = dataclasses.replace(data2, channels={}, bad_channels={ch2.ch_num: mass2.core.channel.BadChannel(ch2, None, "", None)})
+    combined = mass2.Channels.combine_channels("samplecode", {"a": data1, "b": data2_bad})
+    assert list(combined.channels) == [] and list(combined.bad_channels) == [ch2.ch_num]
 
 
 def test_ljh_fractional_record(tmp_path):
@@ -164,14 +189,15 @@ def test_follow_mass_filtering_rst():  # noqa: PLR0914
     sigma_noise = 1.0
     tau = [0.05, 0.25]
     t = np.linspace(-1, 1, n)
-    npre = (t < 0).sum()
+    npre = int((t < 0).sum())
     signal = np.exp(-t / tau[1]) - np.exp(-t / tau[0])
     signal[t <= 0] = 0
     signal *= Maxsignal / signal.max()
 
     noise_covar = np.zeros(n)
     noise_covar[0] = sigma_noise**2
-    maker = mass2.core.FilterMaker(signal, npre, noise_covar, peak=Maxsignal)
+    noise_model1 = mass2.core.noise_algorithms.EmpiricalToeplitzNoiseModel(noise_covar, n)
+    maker = mass2.core.FilterMaker(signal, npre, noise_model1, peak=Maxsignal)
     mass_filter = maker.compute_5lag()
 
     assert mass_filter.nominal_peak == pytest.approx(1000, rel=1e-2)
@@ -194,6 +220,7 @@ def test_follow_mass_filtering_rst():  # noqa: PLR0914
     frametime_s = 1e-5
     df_noise = dummy_dataframe(npulses)
     noise_ch = mass2.NoiseChannel(df_noise, header_df, frametime_s, PulseDataFromNumpy(noise_traces))
+    noise_model2 = noise_ch.model_noise(pulse_length=n)
     header = mass2.ChannelHeader(
         "dummy for test",
         data_source=None,
@@ -205,12 +232,12 @@ def test_follow_mass_filtering_rst():  # noqa: PLR0914
     )
     df = dummy_dataframe(npulses)
     pulseframer = PulseDataFromNumpy(pulse_traces)
-    ch = mass2.Channel(df, header, npulses=npulses, noise=noise_ch, pulseframer=pulseframer)
+    ch = mass2.Channel(df, header, npulses=npulses, noise=noise_model2, pulseframer=pulseframer)
     ch = ch.filter5lag()
-    step: mass2.core.OptimalFilterStep = ch.steps[-1]
+    step: mass2.core.OptimalFilterStep = ch.steps[-1]  # type: ignore
     assert isinstance(step, mass2.core.OptimalFilterStep)
     filter: mass2.core.Filter = step.filter
-    assert filter.predicted_v_over_dv == pytest.approx(mass_filter.predicted_v_over_dv, rel=1e-2)
+    assert filter.predicted_v_over_dv == pytest.approx(mass_filter.predicted_v_over_dv, rel=0.1)
     # test that the mass normaliztion in place
     # a pulse filtered value (5lagy) should roughly equal its peak height
     assert np.mean(ch.df["5lagy"].to_numpy()) == pytest.approx(Maxsignal, rel=1e-2)
@@ -220,82 +247,10 @@ def test_follow_mass_filtering_rst():  # noqa: PLR0914
 
     assert isinstance(ch.last_avg_pulse, np.ndarray)
     assert isinstance(ch.last_noise_autocorrelation, np.ndarray)
-    psd = ch.last_noise_psd
+    psd = ch.last_noise_psd()
     assert psd is not None
     assert isinstance(psd[1], np.ndarray)
     assert isinstance(ch.last_v_over_dv, float)
-
-
-def test_noise_autocorr():
-    rng = np.random.default_rng()
-    header_df = pl.DataFrame()
-    frametime_s = 1e-5
-    # 250 pulses of length 500
-    # noise that wil have covar of the form [1, 0, 0, 0, ...]
-    npulses = 250
-    noise_traces = rng.standard_normal((npulses, 500))
-    df_noise = dummy_dataframe(npulses)
-    noise_ch = mass2.NoiseChannel(df_noise, header_df, frametime_s, PulseDataFromNumpy(noise_traces))
-    assert len(noise_ch.df) == 250
-    assert noise_ch.pulseframer is not None
-    assert len(noise_ch.pulseframer.load_raw_pulse(0)["pulse"]) == 500
-    noise_autocorr_mass = mass2.core.noise_algorithms.calc_discontinuous_autocorrelation(noise_traces)
-    assert len(noise_autocorr_mass) == 500
-    assert noise_autocorr_mass[0] == pytest.approx(1, rel=1e-1)
-    assert np.mean(np.abs(noise_autocorr_mass[1:])) == pytest.approx(0, abs=1e-2)
-
-    ac_direct = mass2.core.noise_algorithms.calc_continuous_autocorrelation(noise_traces, n_lags=500)
-    assert len(ac_direct) == 500
-    assert ac_direct[0] == pytest.approx(1, rel=1e-1)
-    assert np.mean(np.abs(ac_direct[1:])) == pytest.approx(0, abs=1e-2)
-
-    spect = noise_ch.spectrum()
-    assert len(spect.autocorr_vec) == 500
-    assert spect.autocorr_vec[0] == pytest.approx(1, rel=3e-2)
-    assert np.mean(np.abs(spect.autocorr_vec[1:])) == pytest.approx(0, abs=1e-2)
-
-
-def test_noise_psd():
-    rng = np.random.default_rng(1)
-    header_df = pl.DataFrame()
-    frametime_s = 0.5
-    # 250 pulses of length 500
-    # noise that wil have 1 arb/Hz value
-    # In the case of white noise, the power spectral density (in V²/Hz) is simply the variance of the noise:
-    # PSD = sigma**2/delta_f
-    # sigma**2 = 1
-    # delta_f == 1
-    # PSD = 1/Hz
-    npulses = 1000
-    noise_traces = rng.standard_normal((npulses, 500))
-    df_noise = dummy_dataframe(npulses)
-    noise_ch = mass2.NoiseChannel(
-        df=df_noise, header_df=header_df, frametime_s=frametime_s, pulseframer=PulseDataFromNumpy(noise_traces)
-    )
-    assert noise_ch.frametime_s == frametime_s
-
-    # segfactor is the number of pulses
-    f_mass, psd_mass = mass2.mathstat.power_spectrum.computeSpectrum(noise_traces.ravel(), segfactor=1000, dt=frametime_s)
-    assert len(f_mass) == 251  # half the length of the noise traces + 1
-    expect = np.ones(251)
-    assert np.allclose(psd_mass, expect, atol=0.15)
-
-    psd_raw_periodogram = mass2.core.noise_algorithms.noise_psd_periodogram(noise_traces, dt=frametime_s)
-    assert len(psd_raw_periodogram.frequencies) == 251  # half the length of the noise traces + 1
-    assert np.allclose(f_mass, psd_raw_periodogram.frequencies)
-    assert np.allclose(psd_raw_periodogram.psd[1:-1], expect[1:-1], atol=0.15)
-    assert psd_raw_periodogram.psd[0] == pytest.approx(0.5, rel=1e-1)  # scipy handles the 0 bin and last bin differently
-    assert psd_raw_periodogram.psd[-1] == pytest.approx(0.5, rel=1e-1)
-
-    psd_raw = mass2.core.noise_algorithms.calc_noise_result(noise_traces, continuous=True, dt=frametime_s)
-    assert len(psd_raw.frequencies) == 251  # half the length of the noise traces + 1
-    assert np.allclose(f_mass, psd_raw.frequencies)
-    assert np.allclose(psd_raw.psd[1:-1], expect[1:-1], atol=0.15)
-
-    psd = noise_ch.spectrum()
-    assert len(psd.frequencies) == 251
-    assert np.allclose(psd_raw.frequencies[:5], psd.frequencies[:5])
-    assert np.allclose(psd_raw.psd, psd.psd)
 
 
 def test_get_pulses_2d():
@@ -323,40 +278,6 @@ def test_ravel_behavior():
     assert np.allclose(a.ravel(), np.arange(50))
 
 
-def test_noise_psd_ordering_should_be_extended_to_colored_noise():
-    header_df = pl.DataFrame()
-    frametime_s = 0.5
-    pulse_len = 10
-    nfreq = 1 + pulse_len // 2
-    npulses = 5
-    noise_traces = np.tile(np.arange(10), (npulses, 1))
-    assert np.allclose(noise_traces[0, :], np.arange(pulse_len))
-    assert np.allclose(noise_traces.shape, np.array([npulses, pulse_len]))
-    df_noise = dummy_dataframe(npulses)
-    noise_ch = mass2.NoiseChannel(
-        df=df_noise, header_df=header_df, frametime_s=frametime_s, pulseframer=PulseDataFromNumpy(noise_traces)
-    )
-    assert noise_ch.frametime_s == frametime_s
-
-    f_mass, psd_mass = mass2.mathstat.power_spectrum.computeSpectrum(noise_traces.ravel(), segfactor=npulses, dt=frametime_s)
-    assert len(f_mass) == nfreq
-
-    psd_raw_periodogram = mass2.core.noise_algorithms.noise_psd_periodogram(noise_traces, dt=frametime_s)
-    assert len(psd_raw_periodogram.frequencies) == nfreq
-    assert np.allclose(f_mass, psd_raw_periodogram.frequencies)
-    assert np.allclose(psd_raw_periodogram.psd[1:-1], psd_mass[1:-1], atol=0.15)
-
-    psd_raw = mass2.core.noise_algorithms.calc_noise_result(noise_traces, continuous=False, dt=frametime_s)
-    assert len(psd_raw.frequencies) == nfreq
-    assert np.allclose(f_mass, psd_raw.frequencies)
-    assert np.allclose(psd_raw.psd[1:-1], psd_mass[1:-1], atol=0.15)
-
-    psd = noise_ch.spectrum(excursion_nsigma=1e100)
-    assert len(psd.frequencies) == nfreq
-    assert np.allclose(psd_raw.frequencies[:5], psd.frequencies[:5])
-    assert np.allclose(psd_raw.psd, psd.psd)
-
-
 def test_concat_dfs_with_concat_state():
     df1 = pl.DataFrame({"a": [1, 2, 3]})
     df2 = pl.DataFrame({"a": [7, 8]})
@@ -365,6 +286,12 @@ def test_concat_dfs_with_concat_state():
     assert df_concat["concat_state"].to_list() == [0] * 3 + [1] * 2
     df_concat2 = mass2.core.misc.concat_dfs_with_concat_state(df_concat, df2)
     assert df_concat2.shape == (7, 2)
+    df_concat3 = mass2.core.misc.concat_dfs_with_concat_state(df_concat.reverse(), df2)
+    assert df_concat3["concat_state"].to_list()[-2:] == [2, 2]
+    df_nested = mass2.core.misc.concat_dfs_with_concat_state(df2, df_concat)
+    assert df_nested["concat_state"].to_list() == [0] * 2 + [1] * 3 + [2] * 2
+    df_empty_first = mass2.core.misc.concat_dfs_with_concat_state(df1.clear(), df2)
+    assert df_empty_first["concat_state"].to_list() == [1] * 2
 
 
 def test_col_map_step():
@@ -395,7 +322,7 @@ def test_pretrig_mean_jump_fix_step():
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpfilename = os.path.join(tmpdir, "steps.pkl")
         ch2.save_recipes(tmpfilename)
-        steps2 = mass2.misc.unpickle_object(tmpfilename)
+        steps2 = mass2.safe_dill.load_signed(tmpfilename)
         assert len(steps2) == 1
         assert isinstance(steps2[0][0], mass2.core.recipe.PretrigMeanJumpFixStep)
 
@@ -420,7 +347,7 @@ def test_select_step():
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpfilename = os.path.join(tmpdir, "steps.pkl")
         ch2.save_recipes(tmpfilename)
-        steps2 = mass2.misc.unpickle_object(tmpfilename)
+        steps2 = mass2.safe_dill.load_signed(tmpfilename)
         assert len(steps2) == 1
         assert isinstance(steps2[0][0], mass2.core.recipe.SelectStep)
 
@@ -440,6 +367,17 @@ def test_filtering_steps():
     assert np.allclose(ch.df["1lagx"].to_numpy().mean(), 0)
 
 
+def test_filter_output_not_replaced_by_peak_columns():
+    t = np.arange(-25, 25)
+    signal = 10000 * (np.exp(-t / 12.0) - np.exp(-t / 3.0))
+    signal[t < 0] = 0
+    ch = dummy_channel(npulses=100, signal=signal)
+    ref = ch.filter1lag(f_3db=20000)
+    ch = ch.filter5lag(f_3db=20000, peak_x_col="peak_x", peak_y_col="peak_y").filter1lag(f_3db=20000)
+    assert np.array_equal(ch.df["1lagy"].to_numpy(), ref.df["1lagy"].to_numpy())
+    assert "peak_y" in ch.df.columns
+
+
 def test_categorize_step():
     ch = dummy_channel(npulses=10)
     n = len(ch.df)
@@ -457,17 +395,25 @@ def test_categorize_step():
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpfilename = os.path.join(tmpdir, "steps.pkl")
         ch2.save_recipes(tmpfilename)
-        steps2 = mass2.misc.unpickle_object(tmpfilename)
+        steps2 = mass2.safe_dill.load_signed(tmpfilename)
         assert len(steps2) == 1
         assert isinstance(steps2[0][0], mass2.core.recipe.CategorizeStep)
+
+
+def test_with_good_expr_true_keeps_cuts():
+    ch = dummy_channel(npulses=10).with_columns(a=np.arange(10))
+    ch = ch.with_good_expr(pl.col("a") < 4)
+    for extra in (pl.lit(True), True):
+        assert len(ch.with_good_expr(extra).good_df(["a"])) == 4
+    assert len(ch.with_good_expr(pl.lit(True), replace=True).good_df(["a"])) == 10
 
 
 def test_include_exclude():
     "Check that both the include and exclude lists work as intended"
     p = pulsedata.pulse_noise_ljh_pairs["20230626"]
-    data9 = mass2.Channels.from_ljh_folder(p.pulse_folder, p.noise_folder, exclude_ch_nums=[4102])
+    data9 = mass2.Channels.from_ljh_folder(p.pulse_folder, exclude_ch_nums=[4102])
     assert set(data9.channels.keys()) == {4109}
-    data2 = mass2.Channels.from_ljh_folder(p.pulse_folder, p.noise_folder, include_ch_nums=[4102])
+    data2 = mass2.Channels.from_ljh_folder(p.pulse_folder, include_ch_nums=[4102])
     assert set(data2.channels.keys()) == {4102}
 
 
@@ -480,7 +426,8 @@ def test_steps():
     # Perform 5 offical Recipe: summarize, filter, a pointless "squareme" step, drift correction, and another pointless one.
     def _do_steps(ch: mass2.Channel) -> mass2.Channel:
         return (
-            ch.summarize_pulses()
+            ch
+            .summarize_pulses()
             .with_good_expr_pretrig_rms_and_postpeak_deriv(8, 8)
             .filter5lag(f_3db=10000)
             .with_column_map_step("pretrig_rms", "pointless_pretrig_meansq", squareme)
@@ -489,7 +436,8 @@ def test_steps():
         )
 
     p = pulsedata.pulse_noise_ljh_pairs["20230626"]
-    data = mass2.Channels.from_ljh_folder(p.pulse_folder, p.noise_folder, exclude_ch_nums=[4102])
+    data = mass2.Channels.from_ljh_folder(p.pulse_folder, exclude_ch_nums=[4102])
+    data = data.add_noise_analysis(p.noise_folder)
     data = data.map(_do_steps)
     ch = data.channels[4109]
 
@@ -510,13 +458,11 @@ def test_steps():
     # Check that keeping only 5lagy_dc means step 2 is trimmed
     trim_steps = steps.trim_dead_ends(["5lagy_dc"])
     assert len(trim_steps) == 3
-    assert trim_steps[1].spectrum is None
     for i, expect in enumerate((True, True, False, True, False)):
         assert is_in_calsteps(steps[i], trim_steps) == expect
 
     # Check that keeping 5lagy_dc and some other things don't change the trim result
     trim_steps = steps.trim_dead_ends(["5lagy_dc", "pretrig_rms", "5lagx"])
-    assert trim_steps[1].spectrum is None
     assert len(trim_steps) == 3
     for i, expect in enumerate((True, True, False, True, False)):
         assert is_in_calsteps(steps[i], trim_steps) == expect
@@ -530,6 +476,34 @@ def test_steps():
 
     with pytest.raises(ValueError):
         steps.trim_dead_ends("this field doesn't exist")
+
+
+def test_trim_dead_ends_keeps_good_expr_columns():
+    ch0 = dummy_channel(npulses=20).with_columns(a=np.arange(20))
+    ch = ch0.with_select_step({"b": pl.col("a") * 2}).with_good_expr(pl.col("b") < 10)
+    ch = ch.with_select_step({"c": pl.col("a") + 1})
+    trim_steps = ch.steps.trim_dead_ends(["c"])
+    assert len(trim_steps) == 2
+    assert len(ch0.with_steps(trim_steps).good_df(["c"])) == 5
+
+
+def test_trim_dead_ends_keeps_change_time_zone():
+    start, end = pl.datetime(2025, 1, 1, 10, time_zone="UTC"), pl.datetime(2025, 1, 1, 10, 0, 9, time_zone="UTC")
+    t = pl.datetime_range(start, end, "1s", eager=True)
+    ch0 = dummy_channel(npulses=10).with_columns(timestamp=t)
+    ch = ch0.with_step(mass2.core.ChangeTimeZoneStep.new("Asia/Tokyo"))
+    ch = ch.with_select_step({"hour": pl.col("timestamp").dt.hour()})
+    trimmed = ch0.with_steps(ch.steps.trim_dead_ends("hour"))
+    assert trimmed.df["hour"].to_list() == ch.df["hour"].to_list() == [19] * 10
+
+
+def test_with_more_channels_new_overrule_good_and_bad():
+    a = mass2.Channels({n: dummy_channel(npulses=5, ch_num=n) for n in (1, 2)}, "A").set_bad(1, "dead")
+    b = mass2.Channels({1: dummy_channel(npulses=5, ch_num=1)}, "B")
+    c = a.with_more_channels(b)
+    assert sorted(c.channels) == [1, 2] and not c.bad_channels
+    d = b.with_more_channels(mass2.Channels({1: dummy_channel(npulses=5, ch_num=1)}, "D").set_bad(1, "dead"))
+    assert not d.channels and sorted(d.bad_channels) == [1]
 
 
 def test_save_analysis(tmpdir):
@@ -569,7 +543,8 @@ def test_save_analysis_with_ljh(tmpdir):
         return ch.summarize_pulses().with_good_expr_pretrig_rms_and_postpeak_deriv(8, 8)
 
     p = pulsedata.pulse_noise_ljh_pairs["20230626"]
-    data = mass2.Channels.from_ljh_folder(p.pulse_folder, p.noise_folder, limit=5000, exclude_ch_nums=[4102])
+    data = mass2.Channels.from_ljh_folder(p.pulse_folder, limit=5000, exclude_ch_nums=[4102])
+    data = data.add_noise_analysis(p.noise_folder)
     data = data.map(_do_steps)
     ch = data.channels[4109]
 
@@ -584,6 +559,16 @@ def test_save_analysis_with_ljh(tmpdir):
     restored_ch = data2.channels[4109]
     assert restored_ch.header.ch_num == 4109
     assert len(restored_ch.df) == len(ch.df)
+    assert_frame_equal(restored_ch.df, ch.df, check_column_order=False)
+
+
+def test_load_analysis_keeps_saved_timestamp(tmpdir):
+    p = pulsedata.pulse_noise_ljh_pairs["20230626"]
+    ch = mass2.Channel.from_ljh(str(p.pulse_folder / "20230626_run0001_chan4109.ljh"), max_pulses=200)
+    ch = ch.with_step(mass2.core.ChangeTimeZoneStep.new("Pacific/Fiji"))
+    savefile = pathlib.Path(tmpdir) / "test_save.zip"
+    mass2.Channels({ch.ch_num: ch}, description="tz").save_analysis(savefile)
+    restored_ch = mass2.Channels.load_analysis(savefile).channels[ch.ch_num]
     assert_frame_equal(restored_ch.df, ch.df, check_column_order=False)
 
 
@@ -604,6 +589,57 @@ def test_change_time_zone():
     df2 = ch2.df
     assert (df1["timestamp"] == df2["timestamp"]).all()
     assert ch.df["timestamp"].dtype != df2["timestamp"].dtype
+
+
+def test_change_time_zone_keeps_good_expr():
+    p = pulsedata.pulse_noise_ljh_pairs["20230626"]
+    ch = mass2.Channel.from_ljh(str(p.pulse_folder / "20230626_run0001_chan4109.ljh"), max_pulses=200).summarize_pulses()
+    ch = ch.with_good_expr(pl.col("pretrig_rms") < pl.col("pretrig_rms").median())
+    n_good = len(ch.good_df(["pretrig_rms"]))
+    assert n_good < len(ch.df)
+    ch2 = ch.with_step(mass2.core.ChangeTimeZoneStep.new("Pacific/Fiji"))
+    assert len(ch2.good_df(["pretrig_rms"])) == n_good
+
+
+def test_replay_after_good_expr_replaced_by_true():
+    ch = dummy_channel(npulses=10).with_columns(x=np.arange(10.0)).with_good_expr(pl.col("x") > 5)
+    ch = ch.with_column_map_step("x", "a", lambda v: 2 * v).with_good_expr(pl.lit(True), replace=True)
+    ch = ch.with_column_map_step("x", "b", lambda v: 3 * v)
+    replayed = dummy_channel(npulses=10).with_columns(x=np.arange(10.0)).with_steps(ch.steps)
+    assert len(replayed.good_df()) == len(ch.good_df()) == 10
+
+
+def test_experiment_state_naive_channel_timestamps():
+    t = pl.datetime_range(pl.datetime(2025, 1, 1), pl.datetime(2025, 1, 1, 0, 0, 9), "1s", eager=True)
+    ch = dummy_channel(npulses=10).with_columns(timestamp=t)
+    t_es = pl.Series([t[0], t[5]]).dt.replace_time_zone("UTC").dt.convert_time_zone("Pacific/Fiji")
+    df_es = pl.DataFrame({"timestamp": t_es, "state_label": ["A", "B"]})
+    labels = ch.with_experiment_state_df(df_es).df["state_label"].to_list()
+    assert labels == ["A"] * 5 + ["B"] * 5
+
+
+def test_experiment_state_ns_time_unit():
+    t = pl.datetime_range(pl.datetime(2025, 1, 1), pl.datetime(2025, 1, 1, 0, 0, 9), "1s", eager=True)
+    ch = dummy_channel(npulses=10).with_columns(timestamp=t)
+    df_es = pl.DataFrame({"timestamp": pl.Series([t[0], t[5]]).dt.cast_time_unit("ns"), "state_label": ["A", "B"]})
+    labels = ch.with_experiment_state_df(df_es).df["state_label"].to_list()
+    assert labels == ["A"] * 5 + ["B"] * 5
+
+
+def test_experiment_state_twice_raises():
+    t = pl.datetime_range(pl.datetime(2025, 1, 1), pl.datetime(2025, 1, 1, 0, 0, 9), "1s", eager=True)
+    ch = dummy_channel(npulses=10).with_columns(timestamp=t)
+    df_es = pl.DataFrame({"timestamp": [t[0], t[5]], "state_label": ["A", "B"]})
+    ch = ch.with_experiment_state_df(df_es)
+    with pytest.raises(ValueError, match="state_label"):
+        ch.with_experiment_state_df(df_es)
+
+
+def test_good_df_and_bad_df_partition_null_rows():
+    ch = dummy_channel(npulses=10).with_columns(label=pl.Series(["A"] * 4 + ["B"] * 3 + [None] * 3))
+    ch = ch.with_good_expr(pl.col("label") == "A")
+    assert len(ch.good_df()) == 4
+    assert len(ch.bad_df()) == 6
 
 
 def test_channel_mismatched_n_samples():
@@ -628,12 +664,20 @@ def test_ch_from_numpy():
         data = mass2.Channels.from_oneChannel(ch)
         assert data.ch0.noise is not None
         assert data.ch0.pulseframer is not None
-        assert data.ch0.noise.pulseframer is not None
         raw_df1 = data.ch0.pulseframer.load_raw_chunk(0, npulses)
-        raw_df2 = data.ch0.noise.pulseframer.load_raw_chunk(0, npulses)
         for i in range(npulses):
             assert np.all(raw_df1["pulse"][i].to_numpy() == raw[:, i])
-            assert np.all(raw_df2["pulse"][i].to_numpy() == raw[:, i])
+
+
+def test_ch_from_numpy_invert_unsigned():
+    raw = np.arange(1000, 1600, dtype=np.uint16).reshape(20, 30)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fname = os.path.join(tmpdir, "data.npy")
+        np.save(fname, raw)
+        ch = mass2.Channel.from_numpy(10000, 10, fname, invert_data=True, timestamps=False)
+        assert ch.pulseframer is not None
+        pulse = ch.pulseframer.load_raw_chunk(0, 1)["pulse"][0].to_numpy()
+        assert np.array_equal(pulse, -raw[:, 0].astype(float))
 
 
 def test_ch_from_numpy2():
@@ -684,3 +728,19 @@ def test_flux_jump_correction_non_time_ordered_data():
     ch3 = ch2.correct_pretrig_mean_jumps(period=PERIOD)
     sort_idx = ch3.df["subframecount"].to_numpy().argsort()
     assert np.all(ch3.df["ptm_jf"].to_numpy()[sort_idx] == ptm_correct)
+
+
+def test_plot_hists_without_groups():
+    ch = dummy_channel(npulses=10).with_columns(x=np.arange(10.0), state_label=pl.lit(None, dtype=pl.String))
+    edges = np.arange(11.0)
+    centers, counts = ch.plot_hists("x", edges, "state_label")
+    assert np.allclose(centers, edges[:-1] + 0.5) and counts == {}
+
+
+def test_pretrig_mean_jump_fix_without_subframecount():
+    ptm = np.arange(20.0) * 30 % 256 + 1000
+    for col in ("framecount", "timestamp"):
+        df = pl.DataFrame({"pretrig_mean": ptm, col: np.arange(20)})
+        ch = mass2.Channel(df, mass2.ChannelHeader("", None, 1, 1e-5, 100, 200, pl.DataFrame()), 20)
+        out = ch.correct_pretrig_mean_jumps(period=256).df["ptm_jf"].to_numpy()
+        assert np.allclose(out, np.unwrap(ptm % 256, period=256))

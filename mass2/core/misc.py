@@ -4,11 +4,10 @@ Miscellaneous utility functions used in mass2 for plotting, pickling, statistics
 
 from numpy.typing import ArrayLike, NDArray
 from typing import Any, TYPE_CHECKING
-from pathlib import Path
 import numpy as np
 import pylab as plt
 import polars as pl
-import dill
+import os
 import pathlib
 import subprocess
 import sys
@@ -31,20 +30,6 @@ def show(fig: plt.Figure | None = None) -> mo.Html:
     if fig is None:
         fig = plt.gcf()
     return mo.mpl.interactive(fig)
-
-
-def pickle_object(obj: Any, filename: str | Path) -> None:
-    """Pickle the given object to the given filename using dill.
-    Mass2 Recipe objects are compatible with `dill` but _not_ with the standard `pickle` module."""
-    with open(filename, "wb") as file:
-        dill.dump(obj, file)
-
-
-def unpickle_object(filename: str | Path) -> Any:
-    """Unpickle an object from the given filename using dill."""
-    with open(filename, "rb") as file:
-        obj = dill.load(file)
-        return obj
 
 
 def smallest_positive_real(arr: ArrayLike) -> float:
@@ -71,7 +56,7 @@ def good_series(df: pl.DataFrame, col: str, good_expr: pl.Expr, use_expr: bool |
 def median_absolute_deviation(x: ArrayLike) -> float:
     """Return the median absolute deviation of the input, unnormalized."""
     x = np.asarray(x)
-    return float(np.median(np.abs(x - np.median(x))))
+    return float(np.nanmedian(np.abs(x - np.nanmedian(x))))
 
 
 def sigma_mad(x: ArrayLike) -> float:
@@ -83,14 +68,14 @@ def sigma_mad(x: ArrayLike) -> float:
 def outlier_resistant_nsigma_above_mid(x: ArrayLike, nsigma: float = 5) -> float:
     """Return the value that is `nsigma` median absolute deviations (MADs) above the median of the input."""
     x = np.asarray(x)
-    mid = float(np.median(x))
+    mid = float(np.nanmedian(x))
     return mid + nsigma * sigma_mad(x)
 
 
 def outlier_resistant_nsigma_range_from_mid(x: ArrayLike, nsigma: float = 5) -> tuple[float, float]:
     """Return the values that are `nsigma` median absolute deviations (MADs) below and above the median of the input"""
     x = np.asarray(x)
-    mid = float(np.median(x))
+    mid = float(np.nanmedian(x))
     smad = sigma_mad(x)
     return mid - nsigma * smad, mid + nsigma * smad
 
@@ -101,25 +86,25 @@ def midpoints_and_step_size(x: ArrayLike) -> tuple[NDArray, float]:
     d = np.diff(x)
     step_size = float(d[0])
     assert np.allclose(d, step_size, atol=1e-9), f"{d=}"
-    return x[:-1] + step_size, step_size
+    return x[:-1] + 0.5 * step_size, step_size
 
 
 def hist_of_series(series: pl.Series, bin_edges: ArrayLike) -> tuple[NDArray, NDArray]:
     """Return the bin centers and counts of a histogram of the given Series using the given bin edges."""
     bin_edges = np.asarray(bin_edges)
     bin_centers, _ = midpoints_and_step_size(bin_edges)
-    counts = series.rename("count").hist(list(bin_edges), include_category=False, include_breakpoint=False)
-    return bin_centers, counts.to_numpy().T[0]
+    counts, _ = np.histogram(series.drop_nulls().to_numpy(), bin_edges)
+    return bin_centers, counts
 
 
-def plot_hist_of_series(series: pl.Series, bin_edges: ArrayLike, axis: plt.Axes | None = None, **plotkwarg: dict) -> plt.Axes:
+def plot_hist_of_series(series: pl.Series, bin_edges: ArrayLike, axis: plt.Axes | None = None, **plotkwarg: Any) -> plt.Axes:
     """Plot a histogram of the given Series using the given bin edges on the given axis (or a new one if None)."""
     if axis is None:
         plt.figure()
         axis = plt.gca()
     bin_edges = np.asarray(bin_edges)
     bin_centers, step_size = midpoints_and_step_size(bin_edges)
-    hist = series.rename("count").hist(list(bin_edges), include_category=False, include_breakpoint=False)
+    hist, _ = np.histogram(series.drop_nulls().to_numpy(), bin_edges)
     axis.plot(bin_centers, hist, label=series.name, **plotkwarg)
     axis.set_xlabel(series.name)
     axis.set_ylabel(f"counts per {step_size:.2f} unit bin")
@@ -127,7 +112,7 @@ def plot_hist_of_series(series: pl.Series, bin_edges: ArrayLike, axis: plt.Axes 
     return axis
 
 
-def plot_a_vs_b_series(a: pl.Series, b: pl.Series, axis: plt.Axes | None = None, **plotkwarg: dict) -> None:
+def plot_a_vs_b_series(a: pl.Series, b: pl.Series, axis: plt.Axes | None = None, **plotkwarg: Any) -> None:
     """Plot the two given Series as a scatterplot on the given axis (or a new one if None)."""
     if axis is None:
         plt.figure()
@@ -141,12 +126,13 @@ def launch_examples() -> None:
     """Launch marimo edit in the examples folder."""
     examples_folder = pathlib.Path(__file__).parent.parent.parent / "examples"
     # use relative path to avoid this bug: https://github.com/marimo-team/marimo/issues/1895
-    examples_folder_relative = str(examples_folder.relative_to(pathlib.Path.cwd()))
+    examples_folder_relative = os.path.relpath(examples_folder, pathlib.Path.cwd())
     # Prepare the command
     command = ["marimo", "edit", examples_folder_relative] + sys.argv[1:]
 
     # Execute the command
     print(f"launching marimo edit in {examples_folder_relative}")
+    process: subprocess.Popen[bytes] | None = None
     try:
         # Execute the command and directly forward stdout and stderr
         process = subprocess.Popen(command, stdout=sys.stdout, stderr=sys.stderr)
@@ -154,19 +140,20 @@ def launch_examples() -> None:
 
     except KeyboardInterrupt:
         # Handle cleanup on Ctrl-C
-        try:
-            process.terminate()
-        except OSError:
-            pass
-        process.wait()
+        if process is not None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+            process.wait()
         sys.exit(1)
 
     # Check if the command was successful
-    if process.returncode != 0:
+    if process is not None and process.returncode != 0:
         sys.exit(process.returncode)
 
 
-def root_mean_squared(x: ArrayLike, axis: int | tuple[int] | None = None) -> float:
+def root_mean_squared(x: ArrayLike, axis: int | tuple[int, ...] | None = None) -> NDArray[np.floating[Any]] | np.floating[Any]:
     """Return the root mean square of the input along the given axis or axes.
     Does _not_ subtract the mean first."""
     return np.sqrt(np.mean(np.asarray(x) ** 2, axis))
@@ -189,34 +176,23 @@ def merge_dicts_ordered_by_keys(dict1: dict[int, Any], dict2: dict[int, Any]) ->
 def concat_dfs_with_concat_state(df1: pl.DataFrame, df2: pl.DataFrame, concat_state_col: str = "concat_state") -> pl.DataFrame:
     """Concatenate two DataFrames vertically, adding a column `concat_state` (or named according to `concat_state_col`)
     to indicate which DataFrame each row came from."""
-    if concat_state_col in df1.columns:
-        # Continue incrementing from the last known concat_state
-        max_state = df1[concat_state_col][-1]
-        df2 = df2.with_columns(pl.lit(max_state + 1).alias(concat_state_col))
-    else:
-        # Fresh concat: label first as 0, second as 1
+    if concat_state_col not in df1.columns:
         df1 = df1.with_columns(pl.lit(0).alias(concat_state_col))
-        df2 = df2.with_columns(pl.lit(1).alias(concat_state_col))
+    next_state = df1.select(pl.col(concat_state_col).max().fill_null(0) + 1).item()
+    if concat_state_col in df2.columns:
+        df2 = df2.with_columns(pl.col(concat_state_col) - pl.col(concat_state_col).min() + next_state)
+    else:
+        df2 = df2.with_columns(pl.lit(next_state).alias(concat_state_col))
 
     df_out = pl.concat([df1, df2], how="vertical")
     return df_out
 
 
 def extract_column_names_from_polars_expr(expr: pl.Expr) -> list[str]:
-    """Recursively extract all column names from a Polars expression."""
-    names = set()
-    if hasattr(expr, "meta"):
-        meta = expr.meta
-        if hasattr(meta, "root_names"):
-            # For polars >=0.19.0
-            names.update(meta.root_names())
-        elif hasattr(meta, "output_name"):
-            # For older polars
-            names.add(meta.output_name())
-        if hasattr(meta, "inputs"):
-            for subexpr in meta.inputs():
-                names.update(extract_column_names_from_polars_expr(subexpr))
-    return list(names)
+    """Return all root column names referenced by a Polars expression."""
+    # We reimplemented this because expr.meta.root_names() is not available in older versions of polars.
+    # This function should be equivalent to that method, but we leave it here to minimize changes.
+    return expr.meta.root_names()
 
 
 def alwaysTrue() -> pl.Expr:
@@ -235,8 +211,15 @@ class PulseDataFramer(ABC):
     polars DataFrame objects."""
 
     if TYPE_CHECKING:
+
         @property
         def npulses(self) -> int: ...
+
+    def recreate_for_worker(self) -> "PulseDataFramer":
+        """Return a live instance suitable for use in a spawned worker process."""
+        # For subclasses that need to do something special to be usable in a worker process, override this method.
+        # Specifically, file-backed PulseDataFramers that use memory-mapped files must re-open the file in the worker process.
+        return self
 
     @abstractmethod
     def load_raw_chunk(self, start: int, stop: int, step: int = 1, extra_fields: Iterable[str] = []) -> pl.DataFrame: ...
@@ -257,6 +240,11 @@ class PulseDataFramer(ABC):
         order (repeats allowed). Used to keep a Channel's `pulseframer` in sync with its dataframe after
         row-reordering operations such as `head`, `tail`, or `sample`."""
         return ReindexedPulseDataFramer(self, np.asarray(indices, dtype=np.int64))
+
+    def check_rows(self, nrows: int) -> None:
+        """Raise ValueError unless `nrows` equals the number of raw pulse records."""
+        if nrows != self.npulses:
+            raise ValueError(f"Dataframe has {nrows} rows but the raw pulse source has {self.npulses} records")
 
 
 @dataclass(frozen=True)
@@ -354,22 +342,28 @@ class PulseDataFromNumpy(PulseDataFramer):
 
     def load_raw_chunk(self, start: int, stop: int, step: int = 1, extra_fields: Iterable[str] = []) -> pl.DataFrame:
         stop = min(stop, self.npulses)
-        s = slice(start, stop, step)
-        return pl.DataFrame({"pulse": self.pulses[s]})
+        return self.load_raw_pulses(range(start, stop, step), extra_fields)
 
     def load_raw_pulse(self, id: int, extra_fields: Iterable[str] = []) -> pl.DataFrame:
-        return pl.DataFrame({"pulse": self.pulses[id]})
+        return self.load_raw_pulses([id], extra_fields)
 
     def load_raw_pulses(self, ids: Iterable[int], extra_fields: Iterable[str] = []) -> pl.DataFrame:
+        if list(extra_fields):
+            raise ValueError(f"PulseDataFromNumpy has no extra_fields: {list(extra_fields)}")
         return pl.DataFrame({"pulse": self.pulses[list(ids)]})
 
 
 def concat_pulseframers(framers: Iterable["PulseDataFramer | None"]) -> "PulseDataFramer | None":
     """Combine a sequence of per-source PulseDataFramers into one that serves their raw pulses end-to-end,
     in order. Returns None if any input is None, since raw pulses for that part would then be unavailable."""
-    parts = list(framers)
-    if any(p is None for p in parts):
-        return None
-    if len(parts) == 1:
-        return parts[0]
-    return ConcatPulseDataFramer(tuple(parts))  # type: ignore[arg-type]
+    non_none: list[PulseDataFramer] = []
+    for p in framers:
+        if p is None:
+            return None
+        non_none.append(p)
+
+    if len(non_none) == 1:
+        return non_none[0]
+
+    flattened: list[PulseDataFramer] = [q for p in non_none for q in (p.parts if isinstance(p, ConcatPulseDataFramer) else (p,))]
+    return ConcatPulseDataFramer(tuple(flattened))

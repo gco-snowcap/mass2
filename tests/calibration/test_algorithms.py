@@ -2,6 +2,7 @@
 Test code for mass2.calibration.algorithms.
 """
 
+import pytest
 from pytest import approx
 import numpy as np
 import mass2
@@ -22,7 +23,7 @@ def test_find_opt_assignment():
         tries += 1
         inds = np.array(combo)
         _name_e, energies_out, opt_assignments = find_opt_assignment(ph, known_energies[inds])
-        if all(energies_out == known_energies[inds]) and all(opt_assignments == ph[inds]):
+        if np.array_equal(energies_out, known_energies[inds]) and np.array_equal(np.asarray(opt_assignments), ph[inds]):
             passes += 1
     assert passes > tries * 0.9
 
@@ -46,7 +47,7 @@ def test_build_fit_ranges():
     # this call asks for fit ranges at each known energy, and asks to avoid the line at 3050,
     # uses cal1 for the apprixmate calibraiton and asks for 100 eV wide fit ranges
     eout, fit_lo_hi_energy, _slopes_de_dph = build_fit_ranges(known_energies, [3050], cal1, 100)
-    assert all(eout == known_energies)
+    assert np.array_equal(eout, known_energies)
     assert len(fit_lo_hi_energy) == len(known_energies)
     lo, hi = fit_lo_hi_energy[0]
     assert lo == approx(950)
@@ -62,6 +63,17 @@ def test_build_fit_ranges():
     assert hi == approx(3025)
 
 
+@pytest.mark.parametrize("curve", ["loglog", "gain", "invgain", "loggain", "linear"])
+def test_build_fit_ranges_slopes_are_floats(curve):
+    known_energies = np.array([1000.0, 2000.0, 3000.0])
+    maker = EnergyCalibrationMaker.init(0.1 * known_energies, known_energies)
+    cal = getattr(maker, f"make_calibration_{curve}")()
+    _, _, slopes_de_dph = build_fit_ranges(known_energies, [], cal, 100)
+    for slope in slopes_de_dph:
+        assert isinstance(slope, float)
+        assert slope == approx(10, rel=1e-6)
+
+
 def test_build_fit_ranges_ph():
     known_energies = np.array([1000, 2000, 2050, 3000])
     factory = EnergyCalibrationMaker.init(0.1 * known_energies, known_energies)
@@ -70,7 +82,7 @@ def test_build_fit_ranges_ph():
     # this call asks for fit ranges at each known energy, and asks to avoid the line at 3050,
     # uses cal1 for the apprixmate calibraiton and asks for 100 eV wide fit ranges
     eout, fit_lo_hi_energy, _slopes_de_dph = build_fit_ranges_ph(known_energies, [3050], cal1, 100)
-    assert all(eout == known_energies)
+    assert np.array_equal(eout, known_energies)
     assert len(fit_lo_hi_energy) == len(known_energies)
     lo, hi = fit_lo_hi_energy[0]
     assert lo == approx(950 * 0.1)
@@ -102,8 +114,9 @@ def test_complete():
     lm, _lm_heights = find_local_maxima(ph, smoothing_res_ph)
     line_names = ["MnKAlpha", "MnKBeta", "CuKAlpha", "TiKAlpha", "FeKAlpha"]
 
-    _names_e, energies_opt, ph_opt = find_opt_assignment(lm, line_names)
-    ph_opt = np.asarray(ph_opt)
+    lines: list[str | float] = list(line_names)
+    _names_e, energies_opt, ph_opt = find_opt_assignment(lm, lines)
+    ph_opt = np.asarray(ph_opt, dtype=float)
     energies_opt = np.asanyarray(energies_opt)
 
     z = np.zeros_like(energies_opt)
@@ -112,5 +125,24 @@ def test_complete():
 
     _, fit_lo_hi, slopes_de_dph = build_fit_ranges_ph(energies_opt, tuple(), approxcal, 100)
     binsize_ev = 1.0
-    results = multifit(ph, line_names, fit_lo_hi, np.ones_like(slopes_de_dph) * binsize_ev, slopes_de_dph, hide_deprecation=True)
+    results = multifit(ph, line_names, fit_lo_hi, np.ones_like(slopes_de_dph) * binsize_ev, slopes_de_dph, hide_deprecation=True)  # ty: ignore[invalid-argument-type]
     assert results is not None
+
+
+def test_multifit_gaussian_lines():
+    r = np.random.default_rng(1)
+    gain, e0 = 0.5, mass2.STANDARD_FEATURES["CaKAlpha"]
+    ph = gain * (e0 + r.normal(0, 6.0 / np.sqrt(8 * np.log(2)), 20000))
+    ref = np.std(ph / gain) * np.sqrt(8 * np.log(2))
+    for line in ("CaKAlpha", e0):
+        out = multifit(ph, [line], [(gain * (e0 - 50), gain * (e0 + 50))], [0.5], [1 / gain])  # ty: ignore[invalid-argument-type]
+        assert out["eres"][0] == approx(ref, abs=0.1)
+
+
+def test_singlefit_keeps_given_model():
+    line = mass2.spectra["MnKAlpha"]
+    ph = 0.5 * line.rvs(20000, 4, rng=np.random.default_rng(2))
+    model = line.model(has_tails=True, prefix="mn_")
+    result = mass2.calibration.algorithms.singlefit(ph, model, 0.5 * 5700, 0.5 * 5960, 0.25, 0.5)
+    assert "mn_tail_frac" in result.params
+    assert result.params["mn_dph_de"].value == 0.5 and not result.params["mn_dph_de"].vary
